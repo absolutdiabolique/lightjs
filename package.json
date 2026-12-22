@@ -1,0 +1,17 @@
+{
+  "name": "lightjs",
+  "version": "0.1.0",
+  "description": "Fast, physically based 2D wave-optics simulation on the GPU (WebGL2): diffraction, refraction, dispersion and interference in real time.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": ["src"],
+  "scripts": {
+    "demo": "python3 -m http.server 8173",
+    "test": "node --test test/"
+  },
+  "keywords": ["optics", "light", "diffraction", "wave", "fdtd", "webgl", "simulation", "physics"],
+  "license": "MIT"
+}
