@@ -1,6 +1,119 @@
 <!DOCTYPE html>
+<html lang="en">
+<head>
 <meta charset="utf-8">
-<title>lightjs demo</title>
-<meta http-equiv="refresh" content="0; url=caustics.html">
-<link rel="canonical" href="caustics.html">
-<a href="caustics.html">lightjs · 3D spectral caustics</a>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lightjs · 3D spectral caustics</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: #000; color: #d8dee8; overflow: hidden;
+    font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  .title { position: fixed; left: 22px; top: 16px; pointer-events: none; }
+  .title h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .3px; }
+  .title h1 span { color: #8fd3ff; }
+  .title div { color: rgba(216,222,232,.55); font-size: 12px; }
+  .title a { pointer-events: auto; color: rgba(143,211,255,.8); }
+  .stats { position: fixed; left: 22px; bottom: 16px; color: rgba(216,222,232,.55); font-size: 12px;
+    font-variant-numeric: tabular-nums; pointer-events: none; }
+  aside { position: fixed; right: 16px; top: 16px; width: 250px; max-height: calc(100vh - 32px); overflow: auto;
+    background: rgba(10,13,18,.72); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255,255,255,.08); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  aside.collapsed > :not(.head) { display: none; }
+  .head { display: flex; justify-content: space-between; align-items: center; }
+  .head b { font-weight: 600; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field > label { color: #7d8898; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; display: flex; justify-content: space-between; }
+  .field > label output { color: #d8dee8; text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+  select, button { font: inherit; color: #d8dee8; background: rgba(30,38,50,.8); border: 1px solid #2a3444; border-radius: 6px; padding: 5px 8px; }
+  button { cursor: pointer; }
+  select:focus, button:focus-visible, input:focus-visible { outline: 2px solid #3a7bd5; outline-offset: 1px; }
+  input[type=range] { width: 100%; accent-color: #8fd3ff; }
+  .check { display: flex; gap: 8px; align-items: center; color: #b7c0cc; }
+  .hint { color: #7d8898; font-size: 12px; }
+  .error { position: fixed; inset: 0; padding: 40px; color: #ff9b9b; white-space: pre-wrap; background: #000; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div class="title">
+  <h1>light<span>js</span> · caustics</h1>
+  <div>spectral photon tracing + path-traced glass · <a href="../">about lightjs →</a></div>
+</div>
+<div class="stats" id="stats"></div>
+<aside id="panel">
+  <div class="head"><b>Scene</b><button id="collapse" aria-label="Collapse controls">–</button></div>
+  <div class="field">
+    <label for="scene">Preset</label>
+    <select id="scene">
+      <option value="drops">Glass drops</option>
+      <option value="orbs">Glass orbs</option>
+      <option value="prism">Prism</option>
+      <option value="ripple">Rippled glass (pool light)</option>
+      <option value="torus">Glass ring</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="glass">Glass</label>
+    <select id="glass">
+      <option value="BK7">N-BK7 crown</option>
+      <option value="FusedSilica">Fused silica</option>
+      <option value="SF11">SF11 dense flint</option>
+      <option value="Diamond">Diamond</option>
+      <option value="Water">Water</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="disp">Dispersion <output id="dispOut"></output></label>
+    <input id="disp" type="range" min="0" max="12" step="0.5" value="4">
+  </div>
+  <div class="field">
+    <label for="elev">Light height <output id="elevOut"></output></label>
+    <input id="elev" type="range" min="8" max="85" step="1" value="24">
+  </div>
+  <div class="field">
+    <label for="azim">Light direction <output id="azimOut"></output></label>
+    <input id="azim" type="range" min="-180" max="180" step="1" value="10">
+  </div>
+  <div class="field">
+    <label for="aperture">Depth of field <output id="apOut"></output></label>
+    <input id="aperture" type="range" min="0" max="0.3" step="0.005" value="0.06">
+  </div>
+  <div class="field">
+    <label for="focus">Focus <output id="focusOut"></output></label>
+    <input id="focus" type="range" min="-4" max="4" step="0.05" value="0">
+  </div>
+  <div class="field">
+    <label for="exposure">Exposure <output id="expOut"></output></label>
+    <input id="exposure" type="range" min="-3" max="3" step="0.05" value="0">
+  </div>
+  <div class="field">
+    <label for="bloom">Bloom <output id="bloomOut"></output></label>
+    <input id="bloom" type="range" min="0" max="1.5" step="0.05" value="0.5">
+  </div>
+  <div class="field">
+    <label for="grain">Film grain <output id="grainOut"></output></label>
+    <input id="grain" type="range" min="0" max="0.15" step="0.005" value="0.045">
+  </div>
+  <div class="field">
+    <label for="budget">Frame budget</label>
+    <select id="budget">
+      <option value="120" selected>120 fps</option>
+      <option value="144">144 fps</option>
+      <option value="60">60 fps</option>
+      <option value="0">Off: full frame every frame</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="quality">Render scale <output id="qualOut"></output></label>
+    <input id="quality" type="range" min="0.4" max="2" step="0.1" value="1">
+  </div>
+  <label class="check"><input type="checkbox" id="animate"> Animate light</label>
+  <label class="check"><input type="checkbox" id="uncapped"> Uncapped frame rate (benchmark)</label>
+  <div class="hint">Drag to orbit, scroll to zoom. The image refines over a few seconds when still. The frame budget keeps each frame within its GPU time by tracing fewer pixels per frame; still images converge to the same result. Browsers show at most one frame per display refresh: tick Uncapped to render back-to-back and see the real frame rate.</div>
+</aside>
+<script type="module" src="./caustics.js"></script>
+</body>
+</html>

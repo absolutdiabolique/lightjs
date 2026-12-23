@@ -4,9 +4,9 @@ Real-time spectral caustics in the browser, on the GPU (WebGL2, no build step, n
 
 ## ▶ Live demo
 
-[![Glass drops casting rainbow caustics](assets/caustics.jpg)](https://absolutdiabolique.github.io/lightjs/demo/caustics.html)
+[![Glass drops casting rainbow caustics](assets/caustics.jpg)](https://absolutdiabolique.github.io/lightjs/demo/)
 
-**[Open the 3D spectral caustics demo →](https://absolutdiabolique.github.io/lightjs/demo/caustics.html)**
+**[Open the 3D spectral caustics demo →](https://absolutdiabolique.github.io/lightjs/demo/)**
 
 Glass drops, orbs, a prism, rippled glass (pool light) and a glass ring, path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
 
@@ -83,7 +83,7 @@ Serve the folder and open the demo:
 python3 -m http.server 8173
 ```
 
-Then open `http://localhost:8173/demo/caustics.html`. `npm test` checks the glass catalogue (n_d, Abbe numbers) and the colour matching functions.
+Then open `http://localhost:8173/demo/`. `npm test` checks the glass catalogue (n_d, Abbe numbers) and the colour matching functions.
 
 ## Limits
 
@@ -102,7 +102,7 @@ src/
     glsl.js             its GLSL
     primitives.js       glass shapes
   materials.js color.js gl.js
-demo/   caustics.html
+demo/   index.html (the demo) · caustics.js
 test/   materials.test.js (node --test)
 assets/ preview image for this README
 ```
