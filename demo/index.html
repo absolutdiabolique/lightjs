@@ -119,14 +119,6 @@
     <input id="grain" type="range" min="0" max="0.15" step="0.005" value="0.045">
   </div>
   <div class="field">
-    <label for="denoise">Noise reduction</label>
-    <select id="denoise">
-      <option value="color" selected>Colour: smooth rainbow noise</option>
-      <option value="full">Colour + brightness</option>
-      <option value="off">Off</option>
-    </select>
-  </div>
-  <div class="field">
     <label for="budget">Frame budget</label>
     <select id="budget">
       <option value="100" selected>100 fps</option>
@@ -142,7 +134,7 @@
   </div>
   <label class="check"><input type="checkbox" id="animate"> Animate light</label>
   <label class="check"><input type="checkbox" id="uncapped"> Uncapped frame rate (benchmark)</label>
-  <div class="hint">Drag to orbit, scroll to zoom. The image refines over a few seconds when still. The frame budget keeps each frame within its GPU time by tracing fewer pixels per frame; still images converge to the same result. Noise reduction smooths the image while it has few samples and fades out as it converges. Browsers show at most one frame per display refresh: tick Uncapped to render back-to-back and see the real frame rate.</div>
+  <div class="hint">Drag to orbit, scroll to zoom. The image refines over a few seconds when still. The frame budget keeps each frame within its GPU time by tracing fewer pixels per frame; still images converge to the same result. Browsers show at most one frame per display refresh: tick Uncapped to render back-to-back and see the real frame rate.</div>
 </aside>
 <script type="module" src="./caustics.js"></script>
 </body>

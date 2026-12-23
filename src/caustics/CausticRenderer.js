@@ -169,6 +169,7 @@ export class CausticRenderer {
       photonSlices: 'auto',    // or 1..8: frames one photon pass is spread over
       transport: 'photons',    // how the key light reaches the floor: 'photons' (ray traced) or 'waves' (wave optics, no rays)
       waveGrid: 512,           // waves: field resolution (power of two)
+      waveHalf: true,          // waves: keep the field in 16-bit floats (about 1.8x faster)
       waveScale: 1,            // waves: wavelength, as a multiple of 2.5 grid cells at 555 nm (more = more diffraction)
       wavelength: null,        // waves: or an explicit wavelength at 555 nm, scene units
       waveColorBlur: 3,        // waves: smooth the caustics' colour (not brightness) over this many wavelengths; 0 = off
@@ -888,13 +889,16 @@ export class CausticRenderer {
 
   /** One frame of wave work: a bounded number of GPU passes of the current propagation. */
   _waveStep() {
-    if (!this._waves || this._waves.N !== this.waveGrid) {
+    if (!this._waves || this._waves.N !== this.waveGrid || this._waves.requestedHalf !== this.waveHalf) {
       this._waves?.destroy();
-      this._waves = new WaveOptics(this.gl, this.waveGrid);
+      this._waves = new WaveOptics(this.gl, this.waveGrid, this.waveHalf);
+      this._waves.requestedHalf = this.waveHalf;
       this._waveGen = null;
     }
-    // the frame budget's photon slicing (1..8) scales the wave work per frame
-    let budget = this.waveBudget === 'auto' ? Math.ceil(192 / this._slices) : Math.max(1, Math.round(this.waveBudget));
+    // the frame budget's photon slicing (1..8) scales the wave work per frame; 16-bit
+    // passes cost about 0.6 of 32-bit ones, so as many more fit in the same time
+    const perFrame = this._waves.half ? 320 : 192;
+    let budget = this.waveBudget === 'auto' ? Math.ceil(perFrame / this._slices) : Math.max(1, Math.round(this.waveBudget));
     while (budget-- > 0) {
       this._waveGen ??= this._startWavePass();
       if (this._waveGen.next().done) {

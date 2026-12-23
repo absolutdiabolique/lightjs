@@ -71,6 +71,7 @@ export class Program {
       case gl.FLOAT_VEC3: gl.uniform3fv(u.loc, v); break;
       case gl.FLOAT_VEC4: gl.uniform4fv(u.loc, v); break;
       case gl.INT_VEC2: gl.uniform2iv(u.loc, v); break;
+      case gl.UNSIGNED_INT: gl.uniform1ui(u.loc, v); break;
       case gl.INT:
       case gl.BOOL:
       case gl.SAMPLER_2D:

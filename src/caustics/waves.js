@@ -10,7 +10,8 @@ import { Program, createTexture, createFramebuffer } from '../gl.js';
 //
 //   * The field lives on planes perpendicular to the light, over the glass's
 //     outline as the light sees it. It starts as 1 (the bare light) and two
-//     wavelengths travel together in one RGBA32F texel.
+//     wavelengths travel together in one RGBA texel (16-bit floats with
+//     stochastic rounding by default, see store()).
 //   * Each layer is crossed twice from one forward FFT: with air's and with
 //     glass's exact angular-spectrum propagator (non-paraxial, any angle). Each
 //     point then keeps the field of the medium the light crossed there, read
@@ -28,9 +29,9 @@ import { Program, createTexture, createFramebuffer } from '../gl.js';
 // The wavelength is magnified (by default to 2.5 grid cells at 555 nm), so
 // diffraction is visible at scene scale. The light's finite size (passes
 // jitter its direction over its disc) washes fringes out as partial spatial
-// coherence does. The 2D FFT does both axes' butterflies in one pass
-// (vector-radix 2x2 Stockham, log2(N) passes per transform), and the
-// propagators and the merge are folded into the last pass of each transform.
+// coherence does. The 2D FFT does both axes in each pass (vector-radix Stockham;
+// radix 2 x 2 by default, any power of two up to 8 x 8), and the propagators and
+// the merge are folded into the last pass of each transform.
 // ---------------------------------------------------------------------------
 
 const sdfGLSL = /* glsl */ `
@@ -49,11 +50,11 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
-// Shared by the FFT passes: the 2D butterfly (both axes' stages at once) and
-// the angular-spectrum propagator.
+// Shared by the FFT passes: one radix RX x RY stage of the 2D transform (both
+// axes at once) and the angular-spectrum propagator. RX and RY are compiled in.
 const fftGLSL = /* glsl */ `
 uniform int uN;
-uniform int uNs;           // butterfly span of this pass (2, 4, ..., N)
+uniform ivec2 uNs;         // span of this pass in each axis: the product of the radices so far
 uniform float uSign;       // -1 forward, +1 inverse
 uniform vec4 uPlane;       // plane rectangle: min u, min v, size u, size v
 uniform vec2 uK0;          // wavenumbers of the two wavelengths in air (scene units)
@@ -61,18 +62,6 @@ uniform float uDist;       // propagator: distance along the light
 const float TAU = 6.283185307179586;
 vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 vec4 cmul2(vec4 a, vec2 t) { return vec4(cmul(a.xy, t), cmul(a.zw, t)); }
-struct Bfly { ivec2 e; vec2 tx, tz; int H; };
-Bfly bfly(ivec2 j) {
-  int h = uNs / 2;
-  vec2 ang = uSign * TAU * vec2(j % uNs) / float(uNs);
-  return Bfly((j / uNs) * h + j % h, vec2(cos(ang.x), sin(ang.x)), vec2(cos(ang.y), sin(ang.y)), uN / 2);
-}
-vec4 butterfly(highp sampler2D s, Bfly b) {
-  return texelFetch(s, b.e, 0)
-       + cmul2(texelFetch(s, b.e + ivec2(b.H, 0), 0), b.tx)
-       + cmul2(texelFetch(s, b.e + ivec2(0, b.H), 0), b.tz)
-       + cmul2(texelFetch(s, b.e + ivec2(b.H, b.H), 0), cmul(b.tx, b.tz));
-}
 // spatial frequency of spectrum texel j (natural order)
 vec2 freq(ivec2 j) {
   vec2 f = vec2(j);
@@ -89,6 +78,49 @@ vec2 propagator(float k0, float n, vec2 kap) {
 }
 vec4 propagate2(vec4 v, vec2 n, vec2 kap) {
   return vec4(cmul(v.xy, propagator(uK0.x, n.x, kap)), cmul(v.zw, propagator(uK0.y, n.y, kap)));
+}
+// Output j of a Stockham stage (decimation in time): a direct RX x RY-point DFT of
+// inputs N/R apart, each axis's twiddled sum done in turn. prop applies the air
+// propagator to every input first (the first pass of a free-space plane).
+vec4 stage(highp sampler2D s, ivec2 j, bool prop) {
+  ivec2 R = ivec2(RX, RY), np = uNs / R, stride = uN / R;
+  ivec2 e = (j / uNs) * np + j % np;
+  vec2 th = uSign * TAU * vec2(j % uNs) / vec2(uNs);
+  vec2 wx1 = vec2(cos(th.x), sin(th.x)), wy1 = vec2(cos(th.y), sin(th.y));
+  vec4 acc = vec4(0.0);
+  vec2 wy = vec2(1.0, 0.0);
+  for (int my = 0; my < RY; my++) {
+    vec4 row = vec4(0.0);
+    vec2 wx = vec2(1.0, 0.0);
+    for (int mx = 0; mx < RX; mx++) {
+      ivec2 q = e + ivec2(mx, my) * stride;
+      vec4 v = texelFetch(s, q, 0);
+      if (prop) v = propagate2(v, vec2(1.0), freq(q));
+      row += cmul2(v, wx);
+      wx = cmul(wx, wx1);
+    }
+    acc += cmul2(row, wy);
+    wy = cmul(wy, wy1);
+  }
+  return acc;
+}
+// Fields kept in 16-bit floats (HALF): a GPU that truncates toward zero when it
+// writes them would shrink the field a little on every pass, and over a thousand
+// passes in a row darken it. A random offset of up to one 16-bit step, away from
+// zero, makes the GPU's own rounding round up with the right probability:
+// stochastic rounding, unbiased on average. The offset is in [0, 1) steps for
+// truncating GPUs and [-0.5, 0.5) for GPUs that round to nearest (uRoundOffset).
+uniform uint uSeed;
+uniform float uRoundOffset;
+uint hashu(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+vec4 store(vec4 v) {
+#ifdef HALF
+  uint h = hashu(uint(gl_FragCoord.x) + 4096u * uint(gl_FragCoord.y) + 16777216u * uSeed);
+  vec4 r = vec4(uvec4(hashu(h), hashu(h ^ 0x9e3779b9u), hashu(h ^ 0x7f4a7c15u), hashu(h ^ 0x94d049bbu)) >> 8u) / 16777216.0;
+  vec4 ulp = exp2(max(floor(log2(abs(v))), -14.0) - 10.0);
+  v += sign(v) * (r + uRoundOffset) * ulp;
+#endif
+  return v;
 }`;
 
 // Forward FFT pass. Mode 1 (the last pass) also applies the two propagators:
@@ -100,24 +132,25 @@ ${fftGLSL}
 uniform highp sampler2D uSrc;
 uniform int uMode;
 uniform vec2 uN1;          // refractive index of the glass at the two wavelengths
+uniform float uScale;      // 1 / (RX RY): the forward transform is normalised as it goes
 layout(location = 0) out vec4 oAir;
 layout(location = 1) out vec4 oGlass;
 void main() {
   ivec2 j = ivec2(gl_FragCoord.xy);
-  vec4 v = butterfly(uSrc, bfly(j));
+  vec4 v = stage(uSrc, j, false) * uScale;
   if (uMode == 1) {
     vec2 f = vec2(j);
     f -= float(uN) * step(float(uN / 2), f);
     // fade the top of the band (round, so the cut leaves no square ringing):
     // what the glass edges push past it would alias
     float taper = 1.0 - smoothstep(0.85, 1.0, length(f) / float(uN / 2));
-    v *= taper / float(uN * uN);                 // and the inverse transform's 1/N^2
+    v *= taper;
     vec2 kap = freq(j);
-    oAir = propagate2(v, vec2(1.0), kap);
-    oGlass = propagate2(v, uN1, kap);
+    oAir = store(propagate2(v, vec2(1.0), kap));
+    oGlass = store(propagate2(v, uN1, kap));
   } else {
-    oAir = v;
-    oGlass = v;
+    oAir = store(v);
+    oGlass = oAir;
   }
 }`;
 
@@ -179,22 +212,15 @@ float rightArea(float s) {
   float h = 0.5 * uOccW;
   return s >= h ? 0.0 : s <= -h ? -s : (h - s) * (h - s) / (2.0 * uOccW);
 }
-vec4 fetchA(ivec2 e) {
-  vec4 v = texelFetch(uSrcA, e, 0);
-  return uMode == 4 ? propagate2(v, vec2(1.0), freq(e)) : v;
-}
-
 void main() {
   ivec2 j = ivec2(gl_FragCoord.xy);
-  Bfly b = bfly(j);
   if (uMode >= 3) {
-    oA = fetchA(b.e) + cmul2(fetchA(b.e + ivec2(b.H, 0)), b.tx) + cmul2(fetchA(b.e + ivec2(0, b.H)), b.tz)
-       + cmul2(fetchA(b.e + ivec2(b.H, b.H)), cmul(b.tx, b.tz));
+    oA = store(stage(uSrcA, j, uMode == 4));
     oG = oA;
     return;
   }
-  vec4 a = butterfly(uSrcA, b);
-  if (uMode != 2) { oA = a; oG = butterfly(uSrcG, b); return; }
+  vec4 a = stage(uSrcA, j, false);
+  if (uMode != 2) { oA = store(a); oG = store(stage(uSrcG, j, false)); return; }
   vec2 uv = uPlane.xy + (vec2(j) + 0.5) / float(uN) * uPlane.zw;
   vec3 p = uv.x * uE1 + uv.y * uE2 + uW * uDir;
   vec3 back = -uDir * uDist;                     // up the light, across the layer
@@ -238,7 +264,7 @@ void main() {
   vec2 pa = f * uDPhi, pg = (f - 1.0) * uDPhi;
   vec4 v = vec4(cmul(a.xy, vec2(cos(pa.x), sin(pa.x))), cmul(a.zw, vec2(cos(pa.y), sin(pa.y))));
   if (w > 0.0) {
-    vec4 g = butterfly(uSrcG, b);
+    vec4 g = stage(uSrcG, j, false);
     g = vec4(cmul(g.xy, vec2(cos(pg.x), sin(pg.x))), cmul(g.zw, vec2(cos(pg.y), sin(pg.y))));
     v = mix(v, g, w);
   }
@@ -247,7 +273,7 @@ void main() {
   vec2 d = min(vec2(j), vec2(uN - 1) - vec2(j));
   float edge = smoothstep(0.0, uEdge, min(d.x, d.y));
   const vec4 one = vec4(1.0, 0.0, 1.0, 0.0);
-  oA = one + (v - one) * edge;
+  oA = store(one + (v - one) * edge);
   oG = oA;
 }`;
 
@@ -302,22 +328,90 @@ export function lightFrame(dir) {
 }
 
 /**
+ * How the GPU rounds a value written to a 16-bit float target: 'zero' (truncates),
+ * 'nearest', or null if it can't be told (then the fields stay 32-bit).
+ */
+let roundingCache = new WeakMap();
+function halfRounding(gl) {
+  if (roundingCache.has(gl)) return roundingCache.get(gl);
+  const vs = `#version 300 es
+void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`;
+  const fs = `#version 300 es
+precision highp float;
+uniform vec4 uV;
+out vec4 o;
+void main() { o = uV; }`;
+  let result = null;
+  const t = createTexture(gl, 1, 1, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT });
+  const fb = createFramebuffer(gl, [t]);
+  let P = null, vao = null;
+  try {
+    P = new Program(gl, vs, fs);
+    vao = gl.createVertexArray();
+    const u = 2 ** -10;                          // one 16-bit step at 1
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.viewport(0, 0, 1, 1);
+    gl.bindVertexArray(vao);
+    P.use();
+    P.set('uV', [1 + 0.7 * u, 1 + 0.3 * u, -(1 + 0.7 * u), 2 + 1.4 * u]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const b = new Float32Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, b);
+    const steps = [b[0] - 1, b[1] - 1, -b[2] - 1, (b[3] - 2) / 2].map((d) => Math.round(d / u));
+    if (steps.every((s, i) => s === [0, 0, 0, 0][i])) result = 'zero';
+    else if (steps.every((s, i) => s === [1, 0, 1, 1][i])) result = 'nearest';
+  } catch (e) {
+    result = null;
+  } finally {
+    if (P) gl.deleteProgram(P.program);
+    if (vao) gl.deleteVertexArray(vao);
+    gl.deleteFramebuffer(fb);
+    gl.deleteTexture(t);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    while (gl.getError() !== gl.NO_ERROR);
+  }
+  roundingCache.set(gl, result);
+  return result;
+}
+
+/**
+ * Radices of the FFT's passes for an N-point axis: as even as possible, each at
+ * most 2^maxBits (512 = 8 x 8 x 8, 1024 = 8 x 8 x 4 x 4 with maxBits 3).
+ */
+export function fftPlan(N, maxBits) {
+  const L = Math.round(Math.log2(N)), n = Math.ceil(L / maxBits);
+  return Array.from({ length: n }, (_, i) => 1 << (Math.floor(L / n) + (i < L % n ? 1 : 0)));
+}
+
+/**
  * Computes caustic maps by wave propagation. Driven by CausticRenderer: the
  * generator from propagate() issues one GPU pass per step, so a propagation is
  * spread over frames like the photon passes.
  */
 export class WaveOptics {
-  constructor(gl, N) {
+  /**
+   * half: keep the fields in 16-bit floats, which halves the memory traffic of the
+   * FFT passes (the limit on their speed). Used only where the GPU's rounding of
+   * 16-bit writes could be identified (see store() in the shaders).
+   */
+  constructor(gl, N, half = false) {
     this.gl = gl;
     this.N = N;
     this.L = Math.round(Math.log2(N));
     if (1 << this.L !== N) throw new Error('lightjs: waveGrid must be a power of two');
-    this.forward = new Program(gl, fullscreenVS, waveForwardFS);
-    this.inverse = new Program(gl, fullscreenVS, waveInverseFS);
+    this._programs = new Map();
+    // largest radix per axis and pass, 2^radixBits. The passes are limited by memory
+    // traffic, and wider radices read more per output: on an Apple M6, radix 2 is
+    // fastest (a 512 grid: radix 4 is 10% slower, radix 8 twice as slow).
+    this.radixBits = 1;
     this.sweep = new Program(gl, fullscreenVS, waveSweepFS);
     // the field (ping-pong) and the two carried fields, air and glass (ping-pong)
     // and a copy of the field at the start of each layer (ping-pong), for the light's local direction
-    this.tex = [0, 1, 2, 3, 4, 5, 6, 7].map(() => createTexture(gl, N, N));
+    const rounding = half ? halfRounding(gl) : null;
+    this.half = rounding !== null;
+    this._roundOffset = rounding === 'nearest' ? -0.5 : 0;
+    const fmt = half ? { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT } : {};
+    this.tex = [0, 1, 2, 3, 4, 5, 6, 7].map(() => createTexture(gl, N, N, fmt));
     this.single = [createFramebuffer(gl, [this.tex[0]]), createFramebuffer(gl, [this.tex[1]])];
     this.dual = [createFramebuffer(gl, [this.tex[2], this.tex[3]]), createFramebuffer(gl, [this.tex[4], this.tex[5]])];
     // the merge writes the field and its copy: merge[field buffer][copy buffer]
@@ -325,8 +419,22 @@ export class WaveOptics {
     this.vao = gl.createVertexArray();
   }
 
+  /** The forward or inverse stage program for radix rx x ry (compiled on first use). */
+  _stage(kind, rx, ry) {
+    const key = `${kind}${rx}x${ry}`;
+    let P = this._programs.get(key);
+    if (!P) {
+      const defs = `\n#define RX ${rx}\n#define RY ${ry}${this.half ? '\n#define HALF' : ''}`;
+      const src = (kind === 'f' ? waveForwardFS : waveInverseFS).replace('precision highp int;', `precision highp int;${defs}`);
+      P = new Program(this.gl, fullscreenVS, src);
+      this._programs.set(key, P);
+    }
+    return P;
+  }
+
   destroy() {
     const gl = this.gl;
+    this._programs.forEach((P) => gl.deleteProgram(P.program));
     this.tex.forEach((t) => gl.deleteTexture(t));
     [...this.single, ...this.dual, ...this.merge.flat()].forEach((f) => gl.deleteFramebuffer(f));
   }
@@ -340,7 +448,9 @@ export class WaveOptics {
    *         sdf: () => the current distance texture and its uniforms (re-baked while animated) }
    */
   *propagate(p) {
-    const gl = this.gl, N = this.N, L = this.L, F = this.forward, I = this.inverse, S = this.sweep;
+    const gl = this.gl, N = this.N, S = this.sweep;
+    const radices = fftPlan(N, this.radixBits), last = radices.length - 1;
+    const spans = radices.map((_, s) => radices.slice(0, s + 1).reduce((a, r) => a * r, 1));
     const { e1, e2 } = lightFrame(p.dir);
     const k0 = p.lambda.map((l) => (2 * Math.PI) / l);
     // the glass edge ramp: wide enough that the phase step one layer of glass
@@ -359,6 +469,8 @@ export class WaveOptics {
       gl.bindVertexArray(this.vao);
       P.use();
       P.set('uN', N); P.set('uPlane', p.plane); P.set('uK0', k0);
+      P.set('uSeed', (this._seed = ((this._seed ?? 0) + 1) % 251));
+      P.set('uRoundOffset', this._roundOffset);
     };
     const sweep = (tex, i) => {
       common(S);
@@ -384,11 +496,12 @@ export class WaveOptics {
     let src = this.tex[0], si = 1, di = 0, ki = 0;
     const self = this;
     function* forward(dist) {
-      for (let s = 1; s <= L; s++) {
+      for (let s = 0; s <= last; s++) {
+        const F = self._stage('f', radices[s], radices[s]);
         common(F);
-        F.set('uNs', 1 << s); F.set('uSign', -1); F.set('uMode', s === L ? 1 : 0); F.set('uN1', p.n); F.set('uDist', dist);
+        F.set('uNs', [spans[s], spans[s]]); F.set('uScale', 1 / (radices[s] * radices[s])); F.set('uSign', -1); F.set('uMode', s === last ? 1 : 0); F.set('uN1', p.n); F.set('uDist', dist);
         F.texture('uSrc', src, 0);
-        if (s < L) { target(self.single[si]); src = self.tex[si]; si = 1 - si; } else target(self.dual[di]);
+        if (s < last) { target(self.single[si]); src = self.tex[si]; si = 1 - si; } else target(self.dual[di]);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         yield;
       }
@@ -400,15 +513,16 @@ export class WaveOptics {
       let a = this.tex[2 + 2 * di], g = this.tex[3 + 2 * di];
       di = 1 - di;
       const absorb = p.absorb.map((al) => Math.exp(-0.5 * al * dist));
-      for (let s = 1; s <= L; s++) {
+      for (let s = 0; s <= last; s++) {
+        const I = this._stage('i', radices[s], radices[s]);
         common(I);
-        I.set('uNs', 1 << s); I.set('uSign', 1); I.set('uMode', s === L ? 2 : 0); I.set('uDist', dist);
+        I.set('uNs', [spans[s], spans[s]]); I.set('uSign', 1); I.set('uMode', s === last ? 2 : 0); I.set('uDist', dist);
         I.texture('uSrcA', a, 0);
         I.texture('uSrcG', g, 1);
         // bound on every pass: a sampler3D left on unit 0 would clash with uSrcA's 2D texture
         I.texture('uSdfTex', p.sdf().tex, 3, gl.TEXTURE_3D);
         I.texture('uPrev', this.tex[6 + ki], 2);
-        if (s === L) {
+        if (s === last) {
           { const sd = p.sdf(); for (const k of ['uSdfMin', 'uSdfMax', 'uSdfScale', 'uSdfOffset']) I.set(k, sd[k]); }
           I.set('uDir', p.dir); I.set('uE1', e1); I.set('uE2', e2); I.set('uW', ws[i]);
           I.set('uAbsorb', absorb); I.set('uIor', p.n); I.set('uDx', dx); I.set('uOccW', occW); I.set('uEdge', Math.max(4, N / 24));
@@ -432,9 +546,10 @@ export class WaveOptics {
     const wLast = ws[p.layers.length - 1];
     for (let f = 0; f < p.free.length; f++) {
       let a = spectrum;
-      for (let s = 1; s <= L; s++) {
+      for (let s = 0; s <= last; s++) {
+        const I = this._stage('i', radices[s], radices[s]);
         common(I);
-        I.set('uNs', 1 << s); I.set('uSign', 1); I.set('uMode', s === 1 ? 4 : 3); I.set('uDist', p.free[f] - wLast);
+        I.set('uNs', [spans[s], spans[s]]); I.set('uSign', 1); I.set('uMode', s === 0 ? 4 : 3); I.set('uDist', p.free[f] - wLast);
         I.texture('uSrcA', a, 0);
         I.texture('uSrcG', a, 1);
         I.texture('uSdfTex', p.sdf().tex, 3, gl.TEXTURE_3D);

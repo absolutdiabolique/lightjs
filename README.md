@@ -68,15 +68,25 @@ With `transport: 'waves'`, step 1 above is replaced by a wave simulation. Nothin
 2. **Air and glass at once.** Each layer takes one forward 2D FFT and two exact angular-spectrum propagators, one for air and one for glass, with no small-angle approximation. Each point of the field then keeps the result for the medium the light actually crossed there, read from the baked distance field. The two results differ by many radians per layer, so near a surface both are first shifted to the phase of the glass fraction crossed before they are blended; blending them directly would cancel the light.
 3. **Floor sweep.** The floor is tilted to the planes, so it is read as they sweep through it: every floor point takes its brightness from the two planes on either side of it, interpolated by depth. After the last glass the wave is in free space, and further planes are computed directly from one spectrum.
 4. **Surface losses.** Where the light enters or leaves glass, the Fresnel loss follows the angle it meets the surface at. That direction is read from how the wave's phase changes between neighbouring points, not from a traced ray. Light past the critical angle is stopped instead of leaking out at a grazing angle.
-5. **Colour and coherence.** Each propagation carries two wavelengths half the spectrum apart (one RGBA32F texel holds both), through a different point of the light's disc. Over passes this sweeps the spectrum, and the light's size washes out fringes the way partial coherence does in real light.
+5. **Colour and coherence.** Each propagation carries two wavelengths half the spectrum apart (one texel holds both), through a different point of the light's disc. Over passes this sweeps the spectrum, and the light's size washes out fringes the way partial coherence does in real light.
+6. **16-bit fields.** The FFT passes are limited by memory traffic, so the field is kept in 16-bit floats (`waveHalf`), which halves it. Each pass rounds the field, and a propagation rounds it about a thousand times in a row. Some GPUs, Apple's included, truncate toward zero when they write 16-bit floats, which on its own darkened the floor by 14%. So each write uses stochastic rounding: a random offset of up to one 16-bit step, chosen for how this GPU rounds (tested once at startup), makes the rounding unbiased. The averaged map then matches 32-bit to 0.1–0.3%, well under the 3–11% difference between two converged 32-bit maps with different light jitter. A GPU whose rounding can't be identified keeps 32-bit fields.
 
 Refraction, focusing, dispersion, interference and diffraction all come out of the wave equation; none is modelled separately.
 
-The building blocks are known numerical optics: split-step beam propagation is standard in fibre optics and electron microscopy, and blending per-medium propagators ("phase shift plus interpolation") comes from seismic imaging. What is specific to lightjs is the combination for real-time caustics: light-aligned layers swept across the floor, the phase-matched blend that copes with glass-to-air contrast, and both FFT axes plus the propagators and blend folded into log2(N) fragment passes per transform.
+The building blocks are known numerical optics: split-step beam propagation is standard in fibre optics and electron microscopy, and blending per-medium propagators ("phase shift plus interpolation") comes from seismic imaging. What is specific to lightjs is the combination for real-time caustics: light-aligned layers swept across the floor, the phase-matched blend that copes with glass-to-air contrast, both FFT axes plus the propagators and blend folded into log2(N) fragment passes per transform, and unbiased 16-bit storage through stochastic rounding.
 
 - **Magnified wavelength.** Real light is far too short for the grid, so the wavelength is scaled up, by default to 2.5 grid cells at 555 nm (`waveScale` multiplies it; the demo's **Wavelength** slider). That is why diffraction shows at scene scale. The scale is the smallest that still holds light bent by up to about 60°.
 - **Colour.** Magnifying the wavelength also magnifies how differently each colour diffracts and interferes. Fringes that real light keeps far too fine to see would become visible bands of red, green and blue. So by default every colour diffracts at the 555 nm scale (`waveChroma: 1` uses the physical wavelengths). Light through glass still picks up a slightly different phase at each colour, which tints the fringes, so the map's colour, but not its brightness, is averaged over about three wavelengths (`waveColorBlur`). Fringes stay sharp and white, and the colour left is dispersion's smooth rainbows.
-- **Cost.** A propagation takes a thousand or more GPU passes. The frame budget spreads them over frames, so the first wave image appears within about a second and the map refines over the next several (`wavePasses` propagations, 48 by default).
+- **Cost.** A propagation takes a thousand or more GPU passes. The frame budget spreads them over frames, so the first wave image appears within about a second and the map refines over the next several (`wavePasses` propagations, 48 by default). With 16-bit fields a propagation takes 1.65–1.86× less GPU time, and the frame budget fits as many more passes into each frame, so the map converges about 1.7× sooner at the same frame rate:
+
+  | Scene | Layers + free planes | One propagation, 32-bit → 16-bit |
+  | --- | --- | --- |
+  | Diamond-cut tumbler | 56 + 19 | 75 → 45 ms |
+  | Prism | 64 + 32 | 90 → 54 ms |
+  | Glass still life | 107 + 25 | 154 → 83 ms |
+  | Drops | 160 + 31 | 206 → 117 ms |
+
+  These are GPU times at 512², all passes back to back. With the frame budget on, 16-bit frames are about 10% cheaper while doing 1.67× the wave work, and the drops' map converged in 26 s instead of about 45 s. Wider FFT radices (4 or 8 per pass, fewer passes) were slower here: each pass reads more, and memory traffic is the limit.
 - **Accuracy.** Light crossing surfaces that face the light is handled well. Light grazing walls parallel to it is bent less than it should be. Light reflected inside the glass (total internal reflection) is lost rather than guided, so the wave engine shows less of the bright light piping along thick glass than photon tracing does.
 
 ## Performance
@@ -117,7 +127,7 @@ With the wave engine (`transport: 'waves'`), same machine and resolution:
 | Ring | 159 fps | 139 fps | 125 fps |
 | Diamond-cut tumbler | 137 fps | 141 fps | 125 fps |
 
-These are while the wave map is still refining; once it has converged the light work stops.
+These are while the wave map is still refining; once it has converged the light work stops. They were measured with 32-bit fields; 16-bit fields (now the default) spend about 10% less GPU time per frame and converge the map about 1.7× sooner.
 
 ### Noise at equal samples
 
@@ -156,6 +166,7 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 | `photonGrid` | `448` | Photon rays per side of the light grid. |
 | `transport` | `'photons'` | How the key light reaches the floor: `'photons'` (ray traced) or `'waves'` (wave optics, no rays). |
 | `waveGrid` | `512` | Waves: field resolution per side (a power of two). `1024` is sharper and about 4× slower. |
+| `waveHalf` | `true` | Waves: keep the field in 16-bit floats with stochastic rounding, about 1.7× faster. Falls back to 32-bit where the GPU's rounding can't be identified. |
 | `waveScale` | `1` | Waves: wavelength as a multiple of 2.5 grid cells at 555 nm. More means more diffraction. |
 | `wavelength` | `null` | Waves: or an explicit wavelength at 555 nm, in scene units. |
 | `waveColorBlur` | `3` | Waves: averages the caustics' colour, but not their brightness, over this many wavelengths; `0` turns it off. |
