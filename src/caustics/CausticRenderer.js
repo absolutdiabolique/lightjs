@@ -159,7 +159,7 @@ export class CausticRenderer {
     this.running = false;
     this.onBeforeFrame = null;
     this.onFrame = null;
-    this.stats = { fps: 0, divisor: 1, slices: 1, level: 0 };
+    this.stats = { fps: 0, divisor: 1, slices: 1, level: 0, width: 0, height: 0 };
     this._cwNorm = spectrumNorm();
     this._sceneSig = '';
     this._geomSig = '';
@@ -374,7 +374,7 @@ export class CausticRenderer {
     const d = Math.min(MAX_DIVISOR, Math.max(1, div));
     if (d !== this._divisor) { this._divisor = d; this._blockStep = 0; this._order = null; }
     if (this._slice === 0) this._slices = Math.min(8, Math.max(1, slices));
-    Object.assign(this.stats, { divisor: this._divisor, slices: this._slices, level: this._level });
+    Object.assign(this.stats, { divisor: this._divisor, slices: this._slices, level: this._level, width: this._rw, height: this._rh });
   }
 
   /**

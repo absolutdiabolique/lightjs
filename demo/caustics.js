@@ -181,7 +181,7 @@ r.onFrame = () => {
   const waves = r.transport === 'waves';
   const sliced = !waves && s.slices > 1 && r.causticFrames < r.causticPasses ? ` · photon pass over ${s.slices} frames` : '';
   const light = waves ? `wave propagations ${r.causticFrames}/${r.wavePasses}` : `caustic passes ${r.causticFrames}`;
-  $('stats').textContent = `${fps}${sparse}${sliced} · ${conv} · ${light}`;
+  $('stats').textContent = `${fps} · ${s.width}×${s.height}${sparse}${sliced} · ${conv} · ${light}`;
 };
 
 window.caustics = r;

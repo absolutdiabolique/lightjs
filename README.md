@@ -144,7 +144,7 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 | `wavePasses` | `48` | Waves: propagations (two wavelengths each) before the map counts as converged. |
 | `waveBudget` | `'auto'` | Waves: GPU passes per frame, or `'auto'` to follow the frame budget. |
 
-`stats.fps`, `stats.divisor` and `stats.slices` report the frame rate and the current quality level.
+`stats.fps`, `stats.divisor` and `stats.slices` report the frame rate and the current quality level; `stats.width` and `stats.height` give the render resolution (the canvas's size in CSS pixels times `renderScale`).
 
 ## Running locally
 
