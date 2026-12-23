@@ -83,6 +83,8 @@ function apply() {
   r.lightElevation = Number($('elev').value);
   baseAzimuth = Number($('azim').value);
   if (!r.animated) r.lightAzimuth = baseAzimuth;
+  r.lightSize = Number($('lsize').value);
+  r.floorGloss = Number($('gloss').value);
   r.aperture = Number($('aperture').value);
   r.focusOffset = Number($('focus').value);
   r.exposure = 2 ** Number($('exposure').value);
@@ -93,6 +95,8 @@ function apply() {
   $('dispOut').textContent = r.dispersionScale === 1 ? 'real' : r.dispersionScale === 0 ? 'off' : `×${r.dispersionScale}`;
   $('elevOut').textContent = `${r.lightElevation}°`;
   $('azimOut').textContent = `${baseAzimuth}°`;
+  $('lsizeOut').textContent = r.lightSize === 0 ? 'point' : `${r.lightSize}°`;
+  $('glossOut').textContent = r.floorGloss === 0 ? 'matte' : r.floorGloss.toFixed(2);
   $('apOut').textContent = r.aperture.toFixed(3);
   $('focusOut').textContent = (r.focusOffset >= 0 ? '+' : '') + r.focusOffset.toFixed(2);
   $('expOut').textContent = `${Number($('exposure').value) >= 0 ? '+' : ''}${Number($('exposure').value).toFixed(1)} EV`;

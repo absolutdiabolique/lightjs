@@ -8,10 +8,10 @@ import {
 
 const DEG = Math.PI / 180;
 const LAMBDA_MIN = 390, LAMBDA_MAX = 700;
-const MAX_DIVISOR = 4;
+const MAX_DIVISOR = 5;
 // Quality levels of the frame budget: [trace divisor, photon slices]. Higher
 // levels trace fewer pixels and spread photon passes over more frames.
-const LEVELS = [[1, 1], [1, 2], [2, 2], [2, 4], [3, 4], [3, 8], [4, 8]];
+const LEVELS = [[1, 1], [1, 2], [2, 2], [2, 4], [3, 4], [3, 8], [4, 8], [5, 8]];
 
 /** Clamped linear-sRGB response of a wavelength (matches spectrumRGB in GLSL). */
 function spectrumRGB(nm) {
@@ -26,6 +26,35 @@ function spectrumNorm() {
     for (let k = 0; k < 3; k++) acc[k] += c[k] / n;
   }
   return acc;
+}
+
+const smooth = (e0, e1, x) => { const t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1); return t * t * (3 - 2 * t); };
+
+/** The room's radiance without the key light (matches envRadiance in GLSL with uAmbient = 1). */
+function roomRadiance(d) {
+  const az = Math.atan2(d[0], -d[2]);
+  const box1 = smooth(0.16, 0.10, Math.abs(az - 0.9)) * smooth(-0.05, 0.25, d[1]) * smooth(0.95, 0.7, d[1]);
+  const box2 = smooth(0.10, 0.06, Math.abs(az + 1.3)) * smooth(0.0, 0.3, d[1]) * smooth(0.9, 0.6, d[1]);
+  return 0.002 + 1.4 * box1 + 0.7 * box2;
+}
+
+/** Cosine-weighted mean of the room's radiance over the upper hemisphere (what a matte floor sees). */
+let roomIrrCache = null;
+function roomIrradiance() {
+  if (roomIrrCache) return roomIrrCache;
+  const n = 256;
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      // cosine-weighted stratified directions: the mean of the samples is the answer
+      const u1 = (i + 0.5) / n, u2 = (j + 0.5) / n;
+      const r = Math.sqrt(u1), a = 2 * Math.PI * u2;
+      sum += roomRadiance([r * Math.cos(a), Math.sqrt(1 - u1), r * Math.sin(a)]);
+    }
+  }
+  const v = sum / (n * n);
+  roomIrrCache = [v, v, v];
+  return roomIrrCache;
 }
 
 const sub = (a, b) => a.map((v, i) => v - b[i]);
@@ -44,21 +73,26 @@ function blockOrder(d) {
  * Real-time spectral caustics in 3D.
  *
  * Light transport is split in two GPU passes that both converge progressively:
- *  1. Photon pass: a grid of rays from a directional light is traced through
- *     the glass (refraction, Fresnel loss, total internal reflection), one
- *     wavelength per pass. The grid is rasterised as a mesh onto the floor
- *     with intensity = source area / landed area, so caustics come out sharp
- *     instead of speckled.
- *  2. Camera pass: a spectral path tracer (one wavelength per sample) renders
- *     the glass with depth of field; the floor is lit by the caustic map.
+ *  1. Photon pass: a grid of rays from the key light is traced through the
+ *     glass (refraction, Fresnel loss, total internal reflection, spectral
+ *     absorption), one wavelength and one point of the light's disc per pass,
+ *     so passes add up to soft shadows. The grid is rasterised as a mesh onto
+ *     the floor with intensity = source area / landed area, so caustics come
+ *     out sharp instead of speckled. Passes are pipelined: each frame traces a
+ *     slice of one pass and splats the same share of the previous one.
+ *  2. Camera pass: a spectral path tracer (one wavelength per sample, walking
+ *     the spectrum by the golden ratio) renders the glass with depth of field.
+ *     The floor is a matte base under a rough clear coat: lit by the caustic
+ *     map, with the key light's coat highlight evaluated directly, and one
+ *     further path for the room's light and glossy reflections of the glass.
  * Then bloom, lens chromatic aberration, ACES tone mapping, vignette and grain.
  *
  * Both tracers march a distance field baked into a 3D texture, refining with
  * the exact field near surfaces. A frame budget (`targetFps`) keeps frames
  * short: the measured frame interval drives a quality level, and when a full
- * frame does not fit, the camera pass traces one pixel per 2x2 (3x3, 4x4)
- * block per frame and the photon pass is spread over several frames. Still images converge to the
- * same full-resolution result.
+ * frame does not fit, the camera pass traces one pixel per 2x2 (up to 5x5)
+ * block per frame and the photon pass is spread over several frames. Still
+ * images converge to the same full-resolution result.
  */
 export class CausticRenderer {
   constructor(canvas, opts = {}) {
@@ -70,12 +104,18 @@ export class CausticRenderer {
     Object.assign(this, {
       glass: BK7,
       dispersionScale: 1,
-      absorption: 0.03,
+      absorption: 0.03,        // glass absorption, 1/unit, at every wavelength
+      glassTint: 0.12,         // extra absorption toward red and violet (faint tint of thick glass)
       smooth: 0.15,
       lightElevation: 28,
       lightAzimuth: 0,
       lightIntensity: 2.2,
       lightColor: [1, 1, 1],
+      lightSize: 2,            // angular diameter of the key light, degrees (soft shadows)
+      ambient: 1,              // room light: the dark studio and its two soft boxes
+      indirect: true,          // second path from the floor: room light through the glass, glossy reflections
+      floorGloss: 0.5,         // floor clear coat: 0 matte, 1 full dielectric coat (n = 1.5)
+      floorRoughness: 0.5,
       spot: [0, 1.5, 6],
       region: [-8, -6, 16, 16],
       causticResolution: 1024,
@@ -84,9 +124,9 @@ export class CausticRenderer {
       renderScale: 1,
       maxSamples: 4096,
       sdfVoxels: 8e6,
-      targetFps: 120,          // frame budget; 0 renders full quality every frame
+      targetFps: 100,          // frame budget; 0 renders full quality every frame
       uncapped: false,         // render back-to-back instead of once per display refresh (benchmarking)
-      traceDivisor: 'auto',    // or 1..4: trace one pixel per n x n block per frame
+      traceDivisor: 'auto',    // or 1..5: trace one pixel per n x n block per frame
       photonSlices: 'auto',    // or 1..8: frames one photon pass is spread over
       exposure: 1,
       bloom: 0.5,
@@ -164,6 +204,27 @@ export class CausticRenderer {
   get lightDir() {
     const e = this.lightElevation * DEG, a = this.lightAzimuth * DEG;
     return [Math.sin(a) * Math.cos(e), -Math.sin(e), Math.cos(a) * Math.cos(e)];
+  }
+
+  /** Absorption coefficient of the glass at a wavelength (matches absorbAt in GLSL). */
+  absorptionAt(nm) {
+    return this.absorption + this.glassTint * (smooth(560, 720, nm) + 0.5 * smooth(470, 390, nm));
+  }
+
+  /**
+   * Direction of light from point k of the key light's disc. Passes walk the disc
+   * with a low-discrepancy sequence, so accumulated passes give soft shadows.
+   */
+  _lightDirSample(k) {
+    const d = this.lightDir;
+    const radius = (this.lightSize / 2) * DEG;
+    if (radius <= 0) return d;
+    const r = radius * Math.sqrt((0.5 + k * 0.7548776662) % 1);
+    const a = 2 * Math.PI * ((0.5 + k * 0.5698402910) % 1);
+    const u = norm(cross(Math.abs(d[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], d));
+    const v = cross(d, u);
+    const t = Math.tan(r);
+    return norm(d.map((x, i) => x + t * (Math.cos(a) * u[i] + Math.sin(a) * v[i])));
   }
 
   /** Refractive index used for a wavelength (after dispersionScale). */
@@ -269,6 +330,7 @@ export class CausticRenderer {
   reset() {
     this.causticFrames = 0;
     this._slice = 0;
+    this._prevPass = null;
     this._resetView();
     // a new scene may be much cheaper or dearer: restart the budget near the fine end
     // (a heavy scene steps up within a few frames)
@@ -331,6 +393,18 @@ export class CausticRenderer {
       this._probing = false;
       return;
     }
+    // sustained, not just on average: if the slowest tenth of the last 30 frames
+    // overruns (uncapped: 1/targetFps; capped: missed refreshes), go one level up
+    if (h.length >= 30 && this._level < top) {
+      const tail = h.slice(-30).sort((a, b) => a - b)[26];
+      const limit = this.uncapped ? 1000 / this.targetFps : target * 1.5;
+      if (tail > limit) {
+        if (this._probing) this._probeWait = Math.min(1800, this._probeWait * 2);
+        this._setLevel(this._level + 1);
+        this._probing = false;
+        return;
+      }
+    }
     if (this._level === 0) return;
     if (this._probing && this._sinceChange >= 60) { this._probing = false; this._probeWait = 90; }
     // a conservative estimate of the finer level's frame time (as if the whole frame scaled with the
@@ -380,8 +454,10 @@ export class CausticRenderer {
     this.causticAcc = [createTexture(gl, C, C), createTexture(gl, C, C)];
     this.causticAccFb = this.causticAcc.map((t) => createFramebuffer(gl, [t]));
     const N = this.photonGrid;
-    this.photonHits = createTexture(gl, N, N);
-    this.photonHitsFb = createFramebuffer(gl, [this.photonHits]);
+    // two hit buffers: one pass is traced while the previous one is splatted
+    this.photonHits = [createTexture(gl, N, N), createTexture(gl, N, N)];
+    this.photonHitsFb = this.photonHits.map((t) => createFramebuffer(gl, [t]));
+    this._hcur = 0;
   }
 
   _resize() {
@@ -414,8 +490,9 @@ export class CausticRenderer {
 
   _sceneSignature() {
     return JSON.stringify([
-      this.primitives.map((p) => p.encode()), this.glass.id, this.dispersionScale, this.absorption, this.smooth,
-      this.lightElevation, this.lightAzimuth, this.lightIntensity, this.lightColor, this.spot, this.region, this.floorTone,
+      this.primitives.map((p) => p.encode()), this.glass.id, this.dispersionScale, this.absorption, this.glassTint, this.smooth,
+      this.lightElevation, this.lightAzimuth, this.lightIntensity, this.lightColor, this.lightSize, this.spot, this.region,
+      this.floorTone, this.floorGloss, this.floorRoughness, this.ambient, this.indirect,
     ]);
   }
 
@@ -517,60 +594,85 @@ export class CausticRenderer {
     }
   }
 
-  /** Trace one slice of the current photon pass; splat and accumulate when the pass is complete. */
+  /**
+   * One frame of photon work, pipelined so every frame costs the same: trace
+   * slice k of the current pass and splat band k of the previous pass's mesh.
+   * A pass's caustics land in the map one pass after it was traced.
+   */
   _photonStep() {
     const gl = this.gl;
     const T = this.programs.photonTrace;
     const N = this.photonGrid;
     if (this._slice === 0) {
       // golden-ratio sequence: evenly covers the spectrum across passes
-      const u = (0.5 + this.causticFrames * 0.6180339887) % 1;
+      const k = this.causticFrames + (this._prevPass ? 1 : 0);
+      const u = (0.5 + k * 0.6180339887) % 1;
       const nm = LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * u;
       this._pass = {
         ior: this.effectiveIndex(nm),
+        absorb: this.absorptionAt(nm),
+        dir: this._lightDirSample(k),
         rgb: spectrumRGB(nm).map((v, i) => v / this._cwNorm[i]),
         jitter: [Math.random(), Math.random()],
+        hits: this._hcur,
       };
     }
-    const S = this._slices;
-    const y0 = Math.floor((N * this._slice) / S), y1 = Math.floor((N * (this._slice + 1)) / S);
+    const S = this._slices, slice = this._slice;
+    const y0 = Math.floor((N * slice) / S), y1 = Math.floor((N * (slice + 1)) / S);
 
     // 1. trace this slice of photons in a fragment pass (each photon once, coherent)
     T.use();
     T.texture('uSdfTex', this.sdfTex, 3, gl.TEXTURE_3D);
     T.set('uGridN', N);
     T.set('uRegion', this.region);
-    T.set('uLightDir', this.lightDir);
+    T.set('uLightDir', this._pass.dir);
     T.set('uTop', this._top);
     T.set('uIor', this._pass.ior);
+    T.set('uAbsorbL', this._pass.absorb);
     T.set('uJitter', this._pass.jitter);
     gl.bindVertexArray(this.emptyVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.photonHitsFb);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.photonHitsFb[this._pass.hits]);
     gl.viewport(0, 0, N, N);
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, y0, N, y1 - y0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
+
+    // 2. splat the same share of the previous pass
+    if (this._prevPass) this._splatBand(this._prevPass, slice, S);
+
     if (++this._slice < S) return;
     this._slice = 0;
+    this._prevPass = this._pass;
+    this._hcur = 1 - this._hcur;
+  }
 
-    // 2. splat the photon grid as a mesh into the caustic map, then accumulate
-    const P = this.programs.photon, C = this.causticResolution;
+  /** Rasterise band `band` of `bands` of a traced pass's photon mesh; accumulate after the last. */
+  _splatBand(pass, band, bands) {
+    const gl = this.gl;
+    const P = this.programs.photon, C = this.causticResolution, N = this.photonGrid;
+    const rows = N - 1, perRow = rows * 6;
+    const r0 = Math.floor((rows * band) / bands), r1 = Math.floor((rows * (band + 1)) / bands);
     P.use();
-    P.texture('uHits', this.photonHits, 0);
+    P.texture('uHits', this.photonHits[pass.hits], 0);
     P.set('uGridN', N);
     P.set('uRegion', this.region);
-    P.set('uJitter', this._pass.jitter);
-    P.set('uColor', this._pass.rgb);
+    P.set('uJitter', pass.jitter);
+    P.set('uColor', pass.rgb);
     gl.bindVertexArray(this.meshVao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticFrameFb);
     gl.viewport(0, 0, C, C);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE);
-    gl.drawElements(gl.TRIANGLES, this.meshCount, gl.UNSIGNED_INT, 0);
-    gl.disable(gl.BLEND);
+    if (band === 0) {
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    if (r1 > r0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.drawElements(gl.TRIANGLES, (r1 - r0) * perRow, gl.UNSIGNED_INT, r0 * perRow * 4);
+      gl.disable(gl.BLEND);
+    }
+    if (band < bands - 1) return;
 
     const A = this.programs.accumulate;
     A.use();
@@ -579,6 +681,7 @@ export class CausticRenderer {
     // when animated, average over ~8 passes so the single-wavelength passes blend to white
     const blend = this.animated ? Math.max(1 / (n + 1), 0.12) : 1 / (n + 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticAccFb[1 - this._ccur]);
+    gl.viewport(0, 0, C, C);
     A.texture('uPrev', this.causticAcc[this._ccur], 0);
     A.texture('uFrame', this.causticFrame, 1);
     A.set('uBlend', blend);
@@ -623,7 +726,17 @@ export class CausticRenderer {
     P.set('uLightColor', this.lightColor);
     P.set('uSpot', this.spot);
     P.set('uAbsorb', this.absorption);
+    P.set('uTint', this.glassTint);
     P.set('uFloorTone', this.floorTone);
+    P.set('uFloorGloss', this.floorGloss);
+    P.set('uFloorRough', Math.max(0.02, this.floorRoughness));
+    P.set('uAmbient', this.ambient);
+    P.set('uIndirect', this.indirect);
+    P.set('uRoomIrr', roomIrradiance().map((v) => v * this.ambient));
+    // key light disc: same total power as before whatever its size
+    const sunR = Math.max(0.25, this.lightSize / 2) * DEG;
+    P.set('uSunCos', Math.cos(sunR));
+    P.set('uSunRadiance', 0.42 / (Math.PI * sunR * sunR));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     const R = this.programs.resolve;

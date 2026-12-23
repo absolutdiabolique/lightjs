@@ -78,6 +78,14 @@
     <input id="azim" type="range" min="-180" max="180" step="1" value="10">
   </div>
   <div class="field">
+    <label for="lsize">Light size <output id="lsizeOut"></output></label>
+    <input id="lsize" type="range" min="0" max="10" step="0.25" value="2">
+  </div>
+  <div class="field">
+    <label for="gloss">Floor gloss <output id="glossOut"></output></label>
+    <input id="gloss" type="range" min="0" max="1" step="0.05" value="0.5">
+  </div>
+  <div class="field">
     <label for="aperture">Depth of field <output id="apOut"></output></label>
     <input id="aperture" type="range" min="0" max="0.3" step="0.005" value="0.06">
   </div>
@@ -100,7 +108,8 @@
   <div class="field">
     <label for="budget">Frame budget</label>
     <select id="budget">
-      <option value="120" selected>120 fps</option>
+      <option value="100" selected>100 fps</option>
+      <option value="120">120 fps</option>
       <option value="144">144 fps</option>
       <option value="60">60 fps</option>
       <option value="0">Off: full frame every frame</option>

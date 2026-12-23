@@ -257,6 +257,7 @@ uniform vec4 uRegion;      // min x, min z, size x, size z
 uniform vec3 uLightDir;    // direction light travels (y < 0)
 uniform float uTop;
 uniform float uIor;
+uniform float uAbsorbL;    // absorption coefficient of the glass at this pass's wavelength
 out vec4 oHit;             // landed x, landed z, energy, path code
 
 void main() {
@@ -276,6 +277,7 @@ void main() {
     if (ev == TR_CONTINUE) continue;
     if (ev != TR_HIT) { status = ev; break; }
     vec3 n = tr.n, p = tr.p;
+    if (tr.inside) energy *= exp(-uAbsorbL * tr.t);   // Beer-Lambert along the segment just travelled
     if (!tr.inside) {
       if (code > 2.5) break;                  // at most three glass entries
       energy *= 1.0 - fresnel(dot(tr.rd, n), 1.0, uIor);
@@ -416,7 +418,15 @@ uniform float uLightIntensity;
 uniform vec3 uLightColor;
 uniform vec3 uSpot;          // centre x, centre z, radius
 uniform float uAbsorb;
+uniform float uTint;         // extra absorption toward red and violet (iron-tinted glass)
 uniform float uFloorTone;
+uniform float uFloorGloss;   // strength of the floor's clear coat (1 = dielectric, n = 1.5)
+uniform float uFloorRough;   // its GGX roughness
+uniform float uAmbient;      // scale of the room light (everything but the key light)
+uniform bool uIndirect;      // trace a second path from the floor (room light, reflections of the glass)
+uniform vec3 uRoomIrr;       // cosine-weighted mean of the room's radiance over the sky (see envRadiance)
+uniform float uSunCos;       // cos of the key light's angular radius
+uniform float uSunRadiance;
 out vec4 oColor;
 
 uint rngState;
@@ -457,21 +467,63 @@ vec3 causticAt(vec2 xz) {
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-vec3 floorRadiance(vec3 p, vec3 cw) {
-  float spot = exp(-dot(p.xz - uSpot.xy, p.xz - uSpot.xy) / (uSpot.z * uSpot.z));
-  float tone = uFloorTone * (0.75 + 0.5 * fbm(p.xz * 1.7)) * (0.9 + 0.2 * vnoise(p.xz * 40.0));
-  vec3 light = cw * uLightColor * causticAt(p.xz) * (uLightIntensity * -uLightDir.y) * spot;
-  return tone * (light + 0.004);
+// Albedo of the floor at p: a slightly mottled matte surface.
+float floorAlbedo(vec3 p) {
+  return uFloorTone * (0.75 + 0.5 * fbm(p.xz * 1.7)) * (0.9 + 0.2 * vnoise(p.xz * 40.0));
 }
 
-vec3 envRadiance(vec3 rd) {
-  float sun = pow(max(dot(rd, -uLightDir), 0.0), 900.0) * 60.0;
-  float glow = pow(max(dot(rd, -uLightDir), 0.0), 12.0) * 0.08;
-  // two tall soft boxes for highlights on the glass
+// Light the floor receives from the key light, through the glass (the caustic map).
+vec3 floorDirect(vec3 p, vec3 cw) {
+  float spot = exp(-dot(p.xz - uSpot.xy, p.xz - uSpot.xy) / (uSpot.z * uSpot.z));
+  return cw * uLightColor * causticAt(p.xz) * (uLightIntensity * -uLightDir.y) * spot;
+}
+
+// GGX highlight of the key light on the floor's coat, evaluated directly (a tiny
+// bright disc would only give fireflies if found by chance). Same convention as
+// the diffuse term: radiance = BRDF * pi * received light.
+float coatHighlight(vec3 v, float alpha) {
+  vec3 l = -uLightDir;
+  vec3 h = normalize(v + l);
+  float nh = max(h.y, 0.0), nv = max(v.y, 1e-4), nl = max(l.y, 1e-4);
+  float a2 = alpha * alpha;
+  float dd = nh * nh * (a2 - 1.0) + 1.0;
+  float D = a2 / (3.14159265 * dd * dd);
+  float k = alpha * 0.5;
+  float G = (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+  float F = uFloorGloss * (0.04 + 0.96 * pow(1.0 - max(dot(v, h), 0.0), 5.0));
+  return D * G * F / (4.0 * nv * nl) * 3.14159265;
+}
+
+// Spectral absorption of the glass: clear in the green, a little more in the
+// red and violet, like the faint tint of real glass seen through its thickness.
+float absorbAt(float nm) {
+  return uAbsorb + uTint * (smoothstep(560.0, 720.0, nm) + 0.5 * smoothstep(470.0, 390.0, nm));
+}
+
+// The room: a dark studio with two tall soft boxes, plus the key light's disc
+// (only seen in reflections and refractions; its light on the floor comes
+// from the caustic map and the coat highlight, so paths after a floor bounce leave it out).
+vec3 envRadiance(vec3 rd, bool withSun) {
+  float c = dot(rd, -uLightDir);
+  float sun = withSun ? smoothstep(uSunCos - (1.0 - uSunCos) * 0.3, uSunCos + (1.0 - uSunCos) * 0.3, c) * uSunRadiance : 0.0;
+  float glow = withSun ? pow(max(c, 0.0), 12.0) * 0.08 : 0.0;
   float az = atan(rd.x, -rd.z);
   float box1 = smoothstep(0.16, 0.10, abs(az - 0.9)) * smoothstep(-0.05, 0.25, rd.y) * smoothstep(0.95, 0.7, rd.y);
   float box2 = smoothstep(0.10, 0.06, abs(az + 1.3)) * smoothstep(0.0, 0.3, rd.y) * smoothstep(0.9, 0.6, rd.y);
-  return vec3(0.002) + (sun + glow) * uLightColor + vec3(1.4 * box1 + 0.7 * box2);
+  return (sun + glow) * uLightColor + uAmbient * (vec3(0.002) + vec3(1.4 * box1 + 0.7 * box2));
+}
+
+vec3 cosineHemisphere(float u1, float u2) {
+  float r = sqrt(u1), a = 6.2831853 * u2;
+  return vec3(r * cos(a), sqrt(max(0.0, 1.0 - u1)), r * sin(a));
+}
+
+// GGX normal around +y (visible-normal sampling is not needed at this roughness).
+vec3 ggxNormal(float alpha, float u1, float u2) {
+  float t2 = alpha * alpha * u1 / max(1.0 - u1, 1e-6);
+  float ct = inversesqrt(1.0 + t2), st = sqrt(max(0.0, 1.0 - ct * ct));
+  float a = 6.2831853 * u2;
+  return vec3(st * cos(a), ct, st * sin(a));
 }
 
 void main() {
@@ -480,8 +532,10 @@ void main() {
   rngState = uint(pix.x) * 1973u + uint(pix.y) * 9277u + uint(uFrame) * 26699u + 1u;
   rnd(); rnd();
 
-  float lambda = 390.0 + 310.0 * rnd();
+  // wavelengths stratified over frames: each pixel walks the spectrum by the golden ratio
+  float lambda = 390.0 + 310.0 * fract(hash12(vec2(pix) + 0.37) + uFrame * 0.6180339887);
   float ior = iorAt(lambda);
+  float absorb = absorbAt(lambda);
   vec3 cw = spectrumRGB(lambda) / uCWNorm;
 
   vec2 px = vec2(pix) + vec2(rnd(), rnd());
@@ -497,37 +551,63 @@ void main() {
   float tp = 1.0;
   vec3 col = vec3(0.0);
   Tracer tr = tracerStart(ro, rd);
-  int status = TR_LOST;
   int bounces = 0;
+  int maxBounces = 12;
+  bool floorHit = false;     // the path has bounced off the floor once (the key light is then
+                             // already counted: in the caustic map and the coat highlight)
+  bool diffuse = false;      // ...diffusely: the room is then integrated in advance (uRoomIrr), and
+                             // the path only finds what blocks or filters it (no soft-box noise)
   // Only refraction depends on the wavelength. A path that never refracts carries
   // every wavelength at once (white, the mean of cw), which removes colour noise
   // from the floor and reflections; refracted paths keep their single wavelength.
   bool dispersed = false;
-  for (int it = 0; it < 320; it++) {
+  for (int it = 0; it < 400; it++) {
     int ev = tracerStep(tr);
     if (ev == TR_CONTINUE) continue;
-    if (ev != TR_HIT) { status = ev; break; }
+    if (ev == TR_LOST) break;
+    vec3 w = dispersed ? cw : vec3(1.0);
+    if (ev == TR_ESCAPED) {
+      if (tr.rd.y >= -1e-4) { col += tp * (diffuse ? uRoomIrr : envRadiance(tr.rd, !floorHit)) * w; break; }
+      // the floor: a matte base under a rough clear coat
+      vec3 p = tr.ro + tr.rd * (-tr.ro.y / tr.rd.y);
+      float albedo = floorAlbedo(p);
+      float cosV = clamp(-tr.rd.y, 0.0, 1.0);
+      float F = uFloorGloss * (0.04 + 0.96 * pow(1.0 - cosV, 5.0));
+      vec3 direct = floorDirect(p, w);
+      col += tp * ((1.0 - F) * albedo + coatHighlight(-tr.rd, uFloorRough * uFloorRough)) * direct;
+      if (floorHit || !uIndirect) break;      // one floor bounce per path
+      floorHit = true;
+      vec3 nd;
+      if (rnd() < F) {                        // coat: glossy reflection
+        vec3 h = ggxNormal(uFloorRough * uFloorRough, rnd(), rnd());
+        nd = reflect(tr.rd, h);
+        if (nd.y <= 0.0) break;
+        maxBounces = bounces + 4;             // enough for reflected glass to read as glass
+      } else {                                // base: diffuse, lit by the room and the glass
+        nd = cosineHemisphere(rnd(), rnd());
+        tp *= albedo;
+        diffuse = true;
+        maxBounces = bounces + 2;             // room light only needs to cross the glass
+      }
+      tr = tracerStart(vec3(p.x, 1e-3, p.z), nd);
+      continue;
+    }
     vec3 n = tr.n, p = tr.p;
     if (!tr.inside) {
       float F = fresnel(dot(tr.rd, n), 1.0, dispersed ? ior : uNTable[15]);
       if (rnd() < F) { tr.rd = reflect(tr.rd, n); tr.ro = p + n * 2e-3; }
       else { tr.rd = refract(tr.rd, n, 1.0 / ior); tr.ro = p - n * 2e-3; tr.inside = true; dispersed = true; }
     } else {
-      tp *= exp(-uAbsorb * tr.t);
+      tp *= exp(-absorb * tr.t);
       vec3 rr = refract(tr.rd, -n, ior);
       float F = fresnel(dot(tr.rd, n), ior, 1.0);
       if (dot(rr, rr) < 1e-6 || rnd() < F) { tr.rd = reflect(tr.rd, -n); tr.ro = p - n * 2e-3; }
       else { tr.rd = rr; tr.ro = p + n * 2e-3; tr.inside = false; }
     }
     tr.begin = true;
-    if (++bounces >= 12) break;
+    if (++bounces >= maxBounces) break;
   }
-  if (status == TR_ESCAPED) {
-    vec3 w = dispersed ? cw : vec3(1.0);
-    if (tr.rd.y < -1e-4) col = tp * floorRadiance(tr.ro + tr.rd * (-tr.ro.y / tr.rd.y), w);
-    else col = tp * envRadiance(tr.rd) * w;
-  }
-  col = min(col, vec3(40.0));   // tame rare fireflies
+  col = min(col, vec3(60.0));   // tame rare fireflies
   oColor = vec4(col, 1.0);
 }`;
 

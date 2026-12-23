@@ -26,38 +26,44 @@ r.start();
 
 ## How it works
 
-1. **Photon pass.** A grid of rays from a directional light is traced through the glass at one wavelength per pass, swept across the spectrum. Each ray handles refraction, Fresnel loss and dozens of total internal reflections.
+1. **Photon pass.** A grid of rays from the key light is traced through the glass at one wavelength per pass, swept across the spectrum. Each ray handles refraction, Fresnel loss, spectral absorption and dozens of total internal reflections.
    - The landing points are rasterised onto the floor as a mesh, with intensity = source area / landed area. This gives sharp caustics without photon noise.
    - Triangles whose corners took different paths are dropped, so silhouettes stay clean.
-2. **Camera pass.** A spectral path tracer refracts each sample at its own wavelength, so the glass disperses every colour differently. Light that never refracts carries the whole spectrum at once, which keeps the floor and reflections free of colour noise. The tracer also does thin-lens depth of field and lights the floor from the caustic map.
-3. **Post.** Bloom, lens chromatic aberration, ACES tone mapping, vignette and film grain.
+   - The light has a real angular size. Each pass leaves from a different point of its disc, so shadows and caustics are sharp where glass touches the floor and soften with height, as under a real lamp.
+2. **Camera pass.** A spectral path tracer refracts each sample at its own wavelength, so the glass disperses every colour differently. Each pixel walks the spectrum evenly from frame to frame. Light that never refracts carries the whole spectrum at once, which keeps the floor and reflections free of colour noise. The tracer also does thin-lens depth of field.
+3. **Floor.** A matte, slightly mottled base under a rough clear coat:
+   - the key light arrives through the caustic map, and its highlight on the coat is evaluated directly (no fireflies);
+   - one more path per sample brings in the room's light, blocked and tinted by the glass in its way, which gives soft contact shadows. Coat reflections show the glass at grazing angles.
+4. **Glass.** Real Sellmeier dispersion, Fresnel reflection, and a faint spectral tint (a little more absorption in the red and violet) that shows in thick glass.
+5. **Post.** Bloom, lens chromatic aberration, ACES tone mapping, vignette and film grain.
 
 Both passes accumulate progressively. Caustics don't depend on the camera, so orbiting keeps them; only the camera image restarts.
 
 ## Performance
 
-The renderer is built to hold 120 fps or more on an Apple M-series Mac at full resolution.
+The renderer is built to sustain 100 fps at full HD on an Apple M-series Mac, with all of the above turned on.
 
 - **Baked distance field.** The scene's signed distance field is baked into a 3D texture once per scene change. Rays take large steps through the texture and switch to the exact field only near surfaces.
 - **Tight ray clipping.** Every primitive has its own bounding box. Rays that miss them all skip glass entirely, and far primitives are skipped when evaluating the field.
 - **One field evaluation per loop.** Both tracers are written as a small state machine (march, normal, bounce), so the shader has a single call site for the field. That keeps it compact and coherent on the GPU, about 2× faster than separate loops.
-- **Frame budget.** `targetFps` (default 120) sets a budget, and the measured frame interval picks a quality level each frame:
-  - the camera pass traces one pixel per 2×2, 3×3 or 4×4 block per frame (interleaved, with an upsampled preview until every pixel has a sample);
+- **Pipelined caustics.** Each frame traces a slice of one photon pass and draws the same share of the previous pass's mesh, so no frame carries a whole pass.
+- **Frame budget.** `targetFps` (default 100) sets a budget, and the measured frame times pick a quality level. The level reacts to the slowest frames, not just the average:
+  - the camera pass traces one pixel per 2×2 up to 5×5 block per frame (interleaved, with an upsampled preview until every pixel has a sample);
   - the photon pass is spread over up to 8 frames.
 
   Still images converge to the same full-resolution result.
 
-Measured on a Mac mini (Apple M6) at 1630×907, uncapped:
+Measured on a Mac mini (Apple M6) at 1920×1080, uncapped:
 
-| Scene | Still | Orbiting |
-| --- | --- | --- |
-| Drops | 171 fps | 166 fps |
-| Orbs | 284 fps | 333 fps |
-| Prism | 201 fps | 277 fps |
-| Rippled glass | 183 fps | 211 fps |
-| Ring | 259 fps | 328 fps |
+| Scene | Still | Orbiting | Slowest 5% of frames |
+| --- | --- | --- | --- |
+| Drops | 145 fps | 148 fps | under 9.8 ms |
+| Orbs | 120 fps | 159 fps | under 10.5 ms |
+| Prism | 244 fps | 223 fps | under 5.8 ms |
+| Rippled glass | 162 fps | 168 fps | under 8.0 ms |
+| Ring | 156 fps | 138 fps | under 8.6 ms |
 
-With motion turned on, drops run at 147 fps and rippled glass at 160 fps.
+With motion turned on, drops run at 136 fps and rippled glass at 128 fps.
 
 A browser draws at most once per display refresh, so on a 60 Hz screen the demo shows 60 fps. To see the real frame rate, tick **Uncapped frame rate (benchmark)** in the demo, which renders back to back.
 
@@ -65,9 +71,15 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `targetFps` | `120` | Frame budget. `0` renders full quality every frame. |
+| `lightSize` | `2` | Angular diameter of the key light, degrees. `0` is a point light with hard shadows. |
+| `floorGloss` | `0.5` | Strength of the floor's clear coat: `0` matte, `1` a full dielectric coat. |
+| `floorRoughness` | `0.5` | Roughness of the coat. |
+| `ambient` | `1` | Brightness of the room (the dark studio and its two soft boxes). |
+| `indirect` | `true` | Trace the floor's second path (room light through the glass, glossy reflections). |
+| `glassTint` | `0.12` | Extra absorption toward red and violet, per unit of glass. |
+| `targetFps` | `100` | Frame budget. `0` renders full quality every frame. |
 | `uncapped` | `false` | Render back to back instead of once per display refresh (benchmarking). |
-| `traceDivisor` | `'auto'` | Or `1`–`4`: trace one pixel per n×n block per frame. |
+| `traceDivisor` | `'auto'` | Or `1`–`5`: trace one pixel per n×n block per frame. |
 | `photonSlices` | `'auto'` | Or `1`–`8`: frames one photon pass is spread over. |
 | `sdfVoxels` | `8e6` | Voxel budget of the baked distance field. |
 | `renderScale` | `1` | Internal resolution relative to the canvas. |
@@ -87,7 +99,7 @@ Then open `http://localhost:8173/demo/`. `npm test` checks the glass catalogue (
 
 ## Limits
 
-- One glass material per scene, one directional light, and a single floor plane that receives caustics.
+- One glass material per scene, one key light, and a single floor plane that receives caustics.
 - Glass doesn't receive caustics from other glass, and light the glass sends upward is lost.
 - `dispersionScale` can exaggerate dispersion for visibility. The demo labels it whenever it isn't at the real value.
 - WebGL2 with `EXT_color_buffer_float` is required, which every current desktop browser supports.
