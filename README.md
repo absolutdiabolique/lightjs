@@ -45,12 +45,16 @@ r.start();
    - The landing points are rasterised onto the floor as a mesh, with intensity = source area / landed area. This gives sharp caustics without photon noise.
    - Triangles whose corners took different paths are dropped, so silhouettes stay clean.
    - The light has a real angular size. Each pass leaves from a different point of its disc, so shadows and caustics are sharp where glass touches the floor and soften with height, as under a real lamp.
-2. **Camera pass.** A spectral path tracer refracts each sample at its own wavelength, so the glass disperses every colour differently. Each pixel walks the spectrum evenly from frame to frame. Light that never refracts carries the whole spectrum at once, which keeps the floor and reflections free of colour noise. The tracer also does thin-lens depth of field.
+2. **Camera pass.** A spectral path tracer refracts each sample at its own wavelength, so the glass disperses every colour differently. Light that never refracts carries the whole spectrum at once, which keeps the floor and reflections free of colour noise. The tracer also does thin-lens depth of field.
+   - **Wavelengths by importance.** Wavelengths are drawn in proportion to the sum of the eye's red, green and blue responses. This is one-sample multiple importance sampling over the three channels, so light the eye barely sees is rarely traced and no sample's colour weight exceeds 3. The photon and wave passes draw from the same distribution.
+   - **Spread in space and time.** Neighbouring pixels start at evenly spread points of the spectrum (an R2 low-discrepancy pattern) and each walks it by the golden ratio from frame to frame, so any small patch covers the whole spectrum within a few samples.
 3. **Floor.** A matte, slightly mottled base under a rough clear coat:
    - the key light arrives through the caustic map, and its highlight on the coat is evaluated directly (no fireflies);
    - one more path per sample brings in the room's light, blocked and tinted by the glass in its way, which gives soft contact shadows. Coat reflections show the glass at grazing angles.
+   - the coat's reflection direction comes either from its GGX lobe or from the room's two soft boxes, combined by multiple importance sampling (balance heuristic), so their reflections on the floor converge without waiting for the lobe to find them.
 4. **Glass.** Real Sellmeier dispersion, Fresnel reflection, and a faint spectral tint (a little more absorption in the red and violet) that shows in thick glass.
-5. **Post.** Bloom, lens chromatic aberration, ACES tone mapping, vignette and film grain.
+5. **Noise reduction** (`denoise`). While samples are few, single-wavelength samples leave rainbow speckle. Colour is filtered at half resolution and put back on each pixel's own brightness, so detail stays sharp. The filter is an edge-avoiding à-trous wavelet filter, guided by brightness and by an estimate of each pixel's colour noise. Real colour, like a prism's rainbow, changes smoothly between neighbouring pixels while noise jumps at random, so real colour edges and gradients survive. The filter is wide at first and narrows as samples build up; from 256 samples per pixel it is off, and the converged image is untouched. `'full'` also smooths brightness while the image is very noisy.
+6. **Post.** Bloom, lens chromatic aberration, ACES tone mapping, vignette and film grain.
 
 Both passes accumulate progressively. Caustics don't depend on the camera, so orbiting keeps them; only the camera image restarts.
 
@@ -115,6 +119,21 @@ With the wave engine (`transport: 'waves'`), same machine and resolution:
 
 These are while the wave map is still refining; once it has converged the light work stops.
 
+### Noise at equal samples
+
+Error against a 1,400-sample reference, 512×384, photon engine, mean of 8 runs. Colour error is the RMS of each channel's difference from brightness; both errors are relative to the mean brightness.
+
+| Scene | Samples/px | Brightness error, before → now | Colour error, before → now → with `denoise: 'color'` |
+| --- | --- | --- | --- |
+| Prism | 4 | 0.60 → 0.39 | 0.94 → 0.62 → 0.13 |
+| Prism | 16 | 0.30 → 0.19 | 0.46 → 0.30 → 0.08 |
+| Diamond-cut tumbler | 4 | 0.40 → 0.34 | 0.74 → 0.66 → 0.31 |
+| Diamond-cut tumbler | 16 | 0.19 → 0.18 | 0.35 → 0.33 → 0.20 |
+| Glass still life | 4 | 0.65 → 0.65 | 1.16 → 1.11 → 0.62 |
+| Glass still life | 16 | 0.32 → 0.33 | 0.55 → 0.52 → 0.32 |
+
+"Before" is the previous release (uniform wavelengths, GGX-only coat sampling). On the prism, the new sampling halves the samples needed for the same brightness noise. With colour noise reduction, 16 samples have the colour noise the previous release would need about 500 samples for (extrapolated at 1/√samples). The tracer runs at the same speed. Noise reduction takes about a fifth of a frame while it is active, and the frame budget accounts for it.
+
 A browser draws at most once per display refresh, so on a 60 Hz screen the demo shows 60 fps. To see the real frame rate, tick **Uncapped frame rate (benchmark)** in the demo, which renders back to back.
 
 ### Options
@@ -133,6 +152,7 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 | `photonSlices` | `'auto'` | Or `1`–`8`: frames one photon pass is spread over. |
 | `sdfVoxels` | `8e6` | Voxel budget of the baked distance field. |
 | `renderScale` | `1` | Internal resolution relative to the canvas. |
+| `denoise` | `'color'` | Noise reduction while the image converges: `'color'` smooths rainbow noise and keeps brightness, `'full'` smooths brightness too, `'off'`. |
 | `photonGrid` | `448` | Photon rays per side of the light grid. |
 | `transport` | `'photons'` | How the key light reaches the floor: `'photons'` (ray traced) or `'waves'` (wave optics, no rays). |
 | `waveGrid` | `512` | Waves: field resolution per side (a power of two). `1024` is sharper and about 4× slower. |

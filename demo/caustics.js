@@ -115,6 +115,7 @@ function apply() {
   r.grain = Number($('grain').value);
   r.renderScale = Number($('quality').value);
   r.targetFps = Number($('budget').value);
+  r.denoise = $('denoise').value;
   r.transport = $('engine').value;
   r.waveScale = Number($('wave').value);
   $('waveField').hidden = r.transport !== 'waves';

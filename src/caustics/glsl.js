@@ -555,6 +555,7 @@ uniform bool uIndirect;      // trace a second path from the floor (room light, 
 uniform vec3 uRoomIrr;       // cosine-weighted mean of the room's radiance over the sky (see envRadiance)
 uniform float uSunCos;       // cos of the key light's angular radius
 uniform float uSunRadiance;
+uniform float uLamTab[65];   // inverse CDF of the wavelength density (see sampleLambda)
 out vec4 oColor;
 
 uint rngState;
@@ -644,6 +645,41 @@ vec3 envRadiance(vec3 rd, bool withSun) {
   return (sun + glow) * uLightColor + uAmbient * (vec3(0.002) + vec3(1.4 * box1 + 0.7 * box2));
 }
 
+// Wavelengths are drawn in proportion to the sum of the R, G and B responses: one-sample
+// multiple importance sampling over the three channels (balance heuristic), so every
+// sample's colour weight stays below 3 and light the eye barely sees is rarely traced.
+// The density is tabulated as a piecewise-linear inverse CDF; pdf is the one sampled.
+float sampleLambda(float u, out float pdf) {
+  float s = u * 64.0;
+  int i = min(int(s), 63);
+  float a = uLamTab[i], b = uLamTab[i + 1];
+  pdf = 1.0 / (64.0 * (b - a));
+  return mix(a, b, s - float(i));
+}
+
+// The room's two soft boxes as a light to aim at: an az x height rectangle each,
+// chosen by power. Density per solid angle (d(omega) = d(az) d(y) on the sphere).
+const vec4 BOX1 = vec4(0.9, 0.16, 0.0, 0.95);   // centre az, half width, y from, y to
+const vec4 BOX2 = vec4(-1.3, 0.10, 0.0, 0.9);
+const float BOX1_P = 0.81;                       // share of the boxes' power (1.4 x area vs 0.7 x area)
+vec3 sampleBoxes(float u1, float u2, float u3) {
+  vec4 b = u1 < BOX1_P ? BOX1 : BOX2;
+  float az = b.x + (2.0 * u2 - 1.0) * b.y;
+  float y = mix(b.z, b.w, u3);
+  float r = sqrt(max(0.0, 1.0 - y * y));
+  return vec3(r * sin(az), y, -r * cos(az));
+}
+float boxesPdf(vec3 d) {
+  float az = atan(d.x, -d.z), p = 0.0;
+  if (abs(az - BOX1.x) < BOX1.y && d.y > BOX1.z && d.y < BOX1.w) p += BOX1_P / (2.0 * BOX1.y * (BOX1.w - BOX1.z));
+  if (abs(az - BOX2.x) < BOX2.y && d.y > BOX2.z && d.y < BOX2.w) p += (1.0 - BOX1_P) / (2.0 * BOX2.y * (BOX2.w - BOX2.z));
+  return p;
+}
+float ggxD(float nh, float a2) {
+  float dd = nh * nh * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * dd * dd);
+}
+
 vec3 cosineHemisphere(float u1, float u2) {
   float r = sqrt(u1), a = 6.2831853 * u2;
   return vec3(r * cos(a), sqrt(max(0.0, 1.0 - u1)), r * sin(a));
@@ -663,11 +699,15 @@ void main() {
   rngState = uint(pix.x) * 1973u + uint(pix.y) * 9277u + uint(uFrame) * 26699u + 1u;
   rnd(); rnd();
 
-  // wavelengths stratified over frames: each pixel walks the spectrum by the golden ratio
-  float lambda = 390.0 + 310.0 * fract(hash12(vec2(pix) + 0.37) + uFrame * 0.6180339887);
+  // Wavelengths stratified in space and time: neighbouring pixels start at evenly spread
+  // points of the spectrum (the R2 low-discrepancy pattern), then each walks it by the
+  // golden ratio, so any small patch covers the spectrum and colour noise averages out fast.
+  float uL = fract(dot(vec2(pix), vec2(0.7548776662, 0.5698402910)) + uFrame * 0.6180339887);
+  float lpdf;
+  float lambda = sampleLambda(uL, lpdf);
   float ior = iorAt(lambda);
   float absorb = absorbAt(lambda);
-  vec3 cw = spectrumRGB(lambda) / uCWNorm;
+  vec3 cw = spectrumRGB(lambda) / (uCWNorm * (310.0 * lpdf));
 
   vec2 px = vec2(pix) + vec2(rnd(), rnd());
   vec2 ndc = (px / uRes) * 2.0 - 1.0;
@@ -710,9 +750,26 @@ void main() {
       floorHit = true;
       vec3 nd;
       if (rnd() < F) {                        // coat: glossy reflection
-        vec3 h = ggxNormal(uFloorRough * uFloorRough, rnd(), rnd());
-        nd = reflect(tr.rd, h);
+        // One-sample MIS: the direction comes from the GGX lobe or from the soft boxes,
+        // weighted by the balance heuristic over both densities, so the boxes'
+        // reflections converge without waiting for the lobe to find them.
+        float alpha = uFloorRough * uFloorRough, a2 = alpha * alpha;
+        vec3 v = -tr.rd;
+        const float C_GGX = 0.7;
+        float u1 = rnd(), u2 = rnd(), u3 = rnd();
+        if (rnd() < C_GGX || uAmbient <= 0.0) nd = reflect(tr.rd, ggxNormal(alpha, u1, u2));
+        else nd = sampleBoxes(u1, u2, u3);
         if (nd.y <= 0.0) break;
+        vec3 h = normalize(v + nd);
+        float nh = max(h.y, 0.0), vh = max(dot(v, h), 1e-4), nv = max(v.y, 1e-4), nl = max(nd.y, 1e-4);
+        float D = ggxD(nh, a2);
+        float pdf = D * nh / (4.0 * vh);
+        if (uAmbient > 0.0) pdf = C_GGX * pdf + (1.0 - C_GGX) * boxesPdf(nd);
+        float k = alpha * 0.5;
+        float G = (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+        float Fh = uFloorGloss * (0.04 + 0.96 * pow(1.0 - vh, 5.0));
+        // BRDF x cos / pdf, over the probability F of having taken the coat
+        tp *= D * G * Fh / (4.0 * nv) / max(pdf * F, 1e-6);
         maxBounces = bounces + 4;             // enough for reflected glass to read as glass
       } else {                                // base: diffuse, lit by the room and the glass
         nd = cosineHemisphere(rnd(), rnd());
@@ -745,6 +802,112 @@ void main() {
 // Resolve: blend this frame's samples into the full-resolution accumulation.
 // rgb = running mean, a = that pixel's sample count. Pixels not traced yet
 // since the last reset show an upsampled preview from this frame's samples.
+// Noise reduction works on colour at half resolution (colour noise is low-frequency
+// once averaged), then puts the filtered colour back on the full-resolution
+// brightness. Step 1: 2 x 2 average, plus how noisy that colour is. Single-wavelength
+// samples make neighbouring pixels' colours jump at random, while real colour (a
+// rainbow on the floor) changes smoothly, so the spread of colour (rgb over
+// brightness) over the 4 x 4 full-resolution pixels around the block estimates the
+// noise. Alpha holds that variance for the half-resolution pixel (a mean of 4).
+export const denoiseDownFS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+out vec4 o;
+float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+void main() {
+  ivec2 b = ivec2(gl_FragCoord.xy) * 2, hi = textureSize(uSrc, 0) - 1;
+  vec3 sum = vec3(0.0), hs = vec3(0.0), hs2 = vec3(0.0);
+  for (int dy = -1; dy <= 2; dy++)
+    for (int dx = -1; dx <= 2; dx++) {
+      vec3 c = texelFetch(uSrc, clamp(b + ivec2(dx, dy), ivec2(0), hi), 0).rgb;
+      vec3 h = c / max(lum(c), 1e-4);
+      hs += h;
+      hs2 += h * h;
+      if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) sum += c;
+    }
+  vec3 m = hs / 16.0;
+  vec3 v = max(hs2 / 16.0 - m * m, 0.0);
+  o = vec4(sum * 0.25, (v.r + v.g + v.b) * 0.25);
+}`;
+
+// Step 2: one level of an edge-avoiding a-trous wavelet filter (5 x 5 B3-spline taps,
+// uStep texels apart). A tap is weighted down when its brightness differs from this
+// pixel's (relative to uSigma) and when its colour differs by more than the two
+// pixels' colour noise explains (alpha), so real colour edges and gradients survive.
+// Mode 0 averages only colour: the result keeps this pixel's own brightness.
+// Mode 1 averages brightness too.
+export const denoiseFS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform int uStep;
+uniform int uMode;
+uniform float uSigma;
+uniform float uRobust;     // colour: cap on a tap's brightness relative to this pixel's (0: no cap)
+uniform float uChromaK;    // colour differences up to ~sqrt(uChromaK) noise deviations count as noise
+out vec4 o;
+float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy), hi = textureSize(uSrc, 0) - 1;
+  vec4 c0 = texelFetch(uSrc, p, 0);
+  float y0 = lum(c0.rgb);
+  vec3 h0 = c0.rgb / max(y0, 1e-4);
+  const float K[3] = float[3](0.375, 0.25, 0.0625);
+  vec3 acc = vec3(0.0);
+  float wsum = 0.0, ysum = 0.0;
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      vec4 c = texelFetch(uSrc, clamp(p + ivec2(dx, dy) * uStep, ivec2(0), hi), 0);
+      float y = lum(c.rgb);
+      float e = (y - y0) / (uSigma * (y + y0) + 1e-4);
+      vec3 dh = c.rgb / max(y, 1e-4) - h0;
+      float w = K[abs(dx)] * K[abs(dy)] * exp(-e * e - dot(dh, dh) / (uChromaK * (c0.a + c.a) + 1e-3));
+      // for colour, a tap's brightness counts at most uRobust x this pixel's, so one
+      // bright sparkle (a single wavelength) cannot paint its whole neighbourhood
+      float wc = uMode == 0 && uRobust > 0.0 ? w * min(1.0, uRobust * y0 / max(y, 1e-6)) : w;
+      acc += wc * c.rgb;
+      ysum += wc * y;
+      wsum += w;
+    }
+  }
+  vec3 r = uMode == 0 ? (ysum > 1e-6 ? acc * (y0 / ysum) : c0.rgb) : acc / wsum;
+  o = vec4(max(r, 0.0), c0.a);
+}`;
+
+// Step 3: back to full resolution. Each pixel takes the colour (rgb over brightness)
+// of the 4 nearest filtered half-resolution pixels, weighted by distance and by how
+// close their brightness is to its own (so colour does not cross object edges), and
+// keeps its own brightness. uMix blends in the filtered brightness too (mode 'full').
+export const denoiseUpFS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform sampler2D uLow;
+uniform float uMix;
+out vec4 o;
+float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy), hi = textureSize(uLow, 0) - 1;
+  vec4 c0 = texelFetch(uSrc, p, 0);
+  float y0 = lum(c0.rgb);
+  vec2 q = (vec2(p) + 0.5) * 0.5 - 0.5;
+  ivec2 i0 = ivec2(floor(q));
+  vec2 f = q - vec2(i0);
+  vec3 hsum = vec3(0.0);
+  float wsum = 0.0, ysum = 0.0;
+  for (int k = 0; k < 4; k++) {
+    ivec2 d = ivec2(k & 1, k >> 1);
+    vec3 c = texelFetch(uLow, clamp(i0 + d, ivec2(0), hi), 0).rgb;
+    float y = lum(c);
+    float e = (y - y0) / (0.5 * (y + y0) + 1e-4);
+    float w = (d.x == 1 ? f.x : 1.0 - f.x) * (d.y == 1 ? f.y : 1.0 - f.y) * exp(-e * e) + 1e-4;
+    hsum += w * c / max(y, 1e-4);
+    ysum += w * y;
+    wsum += w;
+  }
+  float yl = mix(y0, ysum / wsum, uMix);
+  vec3 r = wsum > 2e-3 ? hsum / wsum * yl : c0.rgb;
+  o = vec4(max(r, 0.0), c0.a);
+}`;
+
 export const resolveFS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;

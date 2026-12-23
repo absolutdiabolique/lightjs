@@ -2,7 +2,7 @@ import { createContext, Program, createTexture, createFramebuffer } from '../gl.
 import { cieXYZ, xyzToLinearSRGB } from '../color.js';
 import { BK7 } from '../materials.js';
 import {
-  MAX_PRIMS, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, chromaBlurFS, renderFS, resolveFS, bakeFS,
+  MAX_PRIMS, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, chromaBlurFS, denoiseFS, denoiseDownFS, denoiseUpFS, renderFS, resolveFS, bakeFS,
   brightFS, blurFS, compositeFS,
 } from './glsl.js';
 import { WaveOptics, lightFrame } from './waves.js';
@@ -27,6 +27,41 @@ function spectrumNorm() {
     for (let k = 0; k < 3; k++) acc[k] += c[k] / n;
   }
   return acc;
+}
+
+/**
+ * Inverse CDF (65 nodes, piecewise linear) of the wavelength density: the sum of the
+ * R, G and B responses (each over its mean), with 2% of a uniform density so every
+ * wavelength stays possible. Sampling it is one-sample MIS over the three channels.
+ */
+function lambdaTable(norm) {
+  const n = 3101, M = 64, span = LAMBDA_MAX - LAMBDA_MIN;
+  const cdf = new Float64Array(n);
+  let acc = 0, prev = 0;
+  for (let i = 0; i < n; i++) {
+    const l = LAMBDA_MIN + (span * i) / (n - 1);
+    const p = spectrumRGB(l).reduce((a, v, k) => a + v / norm[k], 0) + 0.06;
+    if (i > 0) acc += 0.5 * (p + prev);
+    cdf[i] = acc;
+    prev = p;
+  }
+  const tab = new Float32Array(M + 1);
+  tab[0] = LAMBDA_MIN; tab[M] = LAMBDA_MAX;
+  for (let j = 1, i = 1; j < M; j++) {
+    const target = (acc * j) / M;
+    while (cdf[i] < target) i++;
+    const f = (target - cdf[i - 1]) / (cdf[i] - cdf[i - 1]);
+    tab[j] = LAMBDA_MIN + (span * (i - 1 + f)) / (n - 1);
+  }
+  return tab;
+}
+
+/** A wavelength for u in [0, 1) from the table, and its colour weight (mean 1 per channel). */
+function sampleLambda(tab, norm, u) {
+  const M = tab.length - 1, s = u * M, i = Math.min(Math.floor(s), M - 1);
+  const nm = tab[i] + (tab[i + 1] - tab[i]) * (s - i);
+  const pdf = 1 / (M * (tab[i + 1] - tab[i]));
+  return { nm, rgb: spectrumRGB(nm).map((v, k) => v / (norm[k] * (LAMBDA_MAX - LAMBDA_MIN) * pdf)) };
 }
 
 const smooth = (e0, e1, x) => { const t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1); return t * t * (3 - 2 * t); };
@@ -126,6 +161,7 @@ export class CausticRenderer {
       causticPasses: 360,
       renderScale: 1,
       maxSamples: 4096,
+      denoise: 'color',        // noise reduction while the image converges: 'color', 'full' or 'off'
       sdfVoxels: 8e6,
       targetFps: 100,          // frame budget; 0 renders full quality every frame
       uncapped: false,         // render back-to-back instead of once per display refresh (benchmarking)
@@ -161,6 +197,7 @@ export class CausticRenderer {
     this.onFrame = null;
     this.stats = { fps: 0, divisor: 1, slices: 1, level: 0, width: 0, height: 0 };
     this._cwNorm = spectrumNorm();
+    this._lamTab = lambdaTable(this._cwNorm);
     this._sceneSig = '';
     this._geomSig = '';
     this._geomChanges = 0;
@@ -187,6 +224,9 @@ export class CausticRenderer {
       photon: new Program(gl, photonVS, photonFS),
       accumulate: new Program(gl, fullscreenVS, accumulateFS),
       chromaBlur: new Program(gl, fullscreenVS, chromaBlurFS),
+      denoise: new Program(gl, fullscreenVS, denoiseFS),
+      denoiseDown: new Program(gl, fullscreenVS, denoiseDownFS),
+      denoiseUp: new Program(gl, fullscreenVS, denoiseUpFS),
       render: new Program(gl, fullscreenVS, renderFS),
       resolve: new Program(gl, fullscreenVS, resolveFS),
       bake: new Program(gl, fullscreenVS, bakeFS),
@@ -492,12 +532,17 @@ export class CausticRenderer {
     if (rw === this._rw && rh === this._rh) return;
     this._rw = rw; this._rh = rh;
     if (this.viewAcc) {
-      [...this.viewAcc, this.sampleTex, this.bloomA, this.bloomB].forEach((t) => gl.deleteTexture(t));
-      [...this.viewAccFb, this.sampleFb, this.bloomAFb, this.bloomBFb].forEach((f) => gl.deleteFramebuffer(f));
+      [...this.viewAcc, ...this.denoiseTex, ...this.denoiseLow, this.sampleTex, this.bloomA, this.bloomB].forEach((t) => gl.deleteTexture(t));
+      [...this.viewAccFb, ...this.denoiseFb, ...this.denoiseLowFb, this.sampleFb, this.bloomAFb, this.bloomBFb].forEach((f) => gl.deleteFramebuffer(f));
     }
     this.viewAcc = [createTexture(gl, rw, rh), createTexture(gl, rw, rh)];
     this.viewAccFb = this.viewAcc.map((t) => createFramebuffer(gl, [t]));
     this.sampleTex = createTexture(gl, rw, rh, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT });
+    this.denoiseTex = [createTexture(gl, rw, rh, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT })];
+    this.denoiseFb = this.denoiseTex.map((t) => createFramebuffer(gl, [t]));
+    this._lw = Math.ceil(rw / 2); this._lh = Math.ceil(rh / 2);
+    this.denoiseLow = [0, 1].map(() => createTexture(gl, this._lw, this._lh, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT }));
+    this.denoiseLowFb = this.denoiseLow.map((t) => createFramebuffer(gl, [t]));
     this.sampleFb = createFramebuffer(gl, [this.sampleTex]);
     const bw = Math.max(16, rw >> 2), bh = Math.max(16, rh >> 2);
     this._bw = bw; this._bh = bh;
@@ -633,12 +678,12 @@ export class CausticRenderer {
       // golden-ratio sequence: evenly covers the spectrum across passes
       const k = this.causticFrames + (this._prevPass ? 1 : 0);
       const u = (0.5 + k * 0.6180339887) % 1;
-      const nm = LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * u;
+      const { nm, rgb } = sampleLambda(this._lamTab, this._cwNorm, u);
       this._pass = {
         ior: this.effectiveIndex(nm),
         absorb: this.absorptionAt(nm),
         dir: this._lightDirSample(k),
-        rgb: spectrumRGB(nm).map((v, i) => v / this._cwNorm[i]),
+        rgb,
         jitter: [Math.random(), Math.random()],
         hits: this._hcur,
         region: [...this.region],
@@ -804,8 +849,9 @@ export class CausticRenderer {
   _startWavePass() {
     const k = this.causticFrames;
     const u = (0.5 + k * 0.6180339887) % 1;
-    const half = (LAMBDA_MAX - LAMBDA_MIN) / 2;
-    const nms = [LAMBDA_MIN + half * u, LAMBDA_MIN + half * (u + 1)];
+    // one from each half of the wavelength density
+    const samples = [u / 2, (u + 1) / 2].map((v) => sampleLambda(this._lamTab, this._cwNorm, v));
+    const nms = samples.map((x) => x.nm);
     const dir = this._lightDirSample(k);
     const P = this._wavePlane(dir);
     const floor = this._waveRegion();
@@ -827,7 +873,7 @@ export class CausticRenderer {
     // default every colour diffracts at the 555 nm scale; the glass's index at each wavelength
     // still bends the colours apart, so dispersion makes the rainbows.
     const ns = nms.map((nm) => this.effectiveIndex(nm));
-    const [w1, w2] = nms.map((nm) => spectrumRGB(nm).map((v, i) => v / this._cwNorm[i]));
+    const [w1, w2] = samples.map((x) => x.rgb);
     this._waveInfo = { layers: M, free: free.length, plane: P.plane, floor };
     return this._waves.propagate({
       dir, plane: P.plane, wStart: P.w0, layers, free, floor,
@@ -889,6 +935,7 @@ export class CausticRenderer {
     P.set('uAperture', this.aperture);
     P.set('uFocus', Math.max(0.1, this.camera.distance + this.focusOffset));
     P.set('uCWNorm', this._cwNorm);
+    P.set('uLamTab', this._lamTab);
     P.set('uLightDir', this.lightDir);
     P.set('uLightIntensity', this.lightIntensity);
     P.set('uLightColor', this.lightColor);
@@ -918,17 +965,63 @@ export class CausticRenderer {
     R.set('uSampleSize', [sw, sh]);
     R.set('uReset', this._viewFrames === 0);
     // when animated, keep the same response per second however sparse the tracing is
-    R.set('uMinBlend', this.animated ? 1 - Math.pow(0.75, D * D) : 0);
+    const minBlend = this.animated ? 1 - Math.pow(0.75, D * D) : 0;
+    R.set('uMinBlend', minBlend);
+    // samples a pixel effectively averages (a running blend with weight w holds about (2 - w) / w)
+    this._effSamples = minBlend > 0 ? Math.min(this.samples + 1 / (D * D), (2 - minBlend) / minBlend) : Infinity;
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this._cur = 1 - this._cur;
     this._viewFrames++;
     this.samples += 1 / (D * D);
   }
 
+  /**
+   * Noise reduction of the accumulated image, fading as samples build up so the
+   * converged image is untouched. Colour is filtered at half resolution with an
+   * edge-avoiding a-trous filter guided by brightness and by the local colour noise,
+   * over up to ~60 px at 1 sample per pixel and less as samples build up (none from
+   * 256), then put back on each full-resolution pixel's own brightness. 'full' also
+   * blends in the filtered brightness, fully below 4 samples, none from 64.
+   */
+  _denoise(src) {
+    if (this.denoise !== 'color' && this.denoise !== 'full') return src;
+    const spp = Math.max(Math.min(this.samples, this._effSamples ?? Infinity), 0.25);
+    const levels = Math.max(0, Math.min(4, Math.ceil(Math.log2(16 / Math.sqrt(spp)))));
+    if (levels === 0) return src;
+    const full = this.denoise === 'full';
+    const gl = this.gl;
+    const P = this.programs;
+    gl.viewport(0, 0, this._lw, this._lh);
+    P.denoiseDown.use();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.denoiseLowFb[0]);
+    P.denoiseDown.texture('uSrc', src, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const D = P.denoise.use();
+    D.set('uMode', full ? 1 : 0);
+    // brightness differences still treated as the same surface: wide while noisy
+    D.set('uSigma', full ? 0.6 : 1 + 3 * Math.sqrt(8 / Math.max(spp, 8)));
+    D.set('uRobust', 3);      // a tap's brightness counts at most 3x this pixel's
+    D.set('uChromaK', 4);
+    for (let i = 0; i < levels; i++) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.denoiseLowFb[(i + 1) & 1]);
+      D.texture('uSrc', this.denoiseLow[i & 1], 0);
+      D.set('uStep', 1 << i);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.viewport(0, 0, this._rw, this._rh);
+    const U = P.denoiseUp.use();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.denoiseFb[0]);
+    U.texture('uSrc', src, 0);
+    U.texture('uLow', this.denoiseLow[levels & 1], 1);
+    U.set('uMix', full ? Math.min(1, Math.max(0, Math.log2(64 / spp) / 4)) : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return this.denoiseTex[0];
+  }
+
   _post(time) {
     const gl = this.gl;
     gl.bindVertexArray(this.emptyVao);
-    const hdr = this.viewAcc[this._cur];
+    const hdr = this._denoise(this.viewAcc[this._cur]);
 
     const B = this.programs.bright;
     B.use();
