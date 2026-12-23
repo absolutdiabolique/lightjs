@@ -10,8 +10,6 @@ export class Material {
    * @param {number} [o.n]           constant refractive index
    * @param {number[][]} [o.sellmeier] [[B, C(µm²)], ...]: n² = 1 + Σ B λ² / (λ² − C)
    * @param {number[]} [o.cauchy]    [A, B(µm²), C(µm⁴)]: n = A + B/λ² + C/λ⁴
-   * @param {number} [o.absorption]  intensity attenuation coefficient, 1/µm
-   * @param {boolean} [o.conductor]  perfect electric conductor (opaque metal)
    */
   constructor(o) {
     this.id = nextId++;
@@ -19,8 +17,6 @@ export class Material {
     this.n = o.n ?? 1;
     this.sellmeier = o.sellmeier ?? null;
     this.cauchy = o.cauchy ?? null;
-    this.absorption = o.absorption ?? 0;
-    this.conductor = !!o.conductor;
   }
 
   /** Refractive index at wavelength `nm`. */
@@ -50,7 +46,6 @@ export function dielectric(n, name = `n=${n}`) {
   return new Material({ name, n });
 }
 
-export const Vacuum = new Material({ name: 'Vacuum', n: 1 });
 export const Air = new Material({ name: 'Air', n: 1.000277 });
 
 export const BK7 = new Material({
@@ -82,8 +77,5 @@ export const Diamond = new Material({
   name: 'Diamond',
   sellmeier: [[0.3306, 0.175 ** 2], [4.3356, 0.106 ** 2]],
 });
-
-export const Metal = new Material({ name: 'Perfect conductor', conductor: true });
-export const Absorber = new Material({ name: 'Absorber', n: 1, absorption: 8 });
 
 export const Glasses = { BK7, FusedSilica, SF11, Diamond, Water };

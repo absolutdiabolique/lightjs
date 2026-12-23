@@ -40,7 +40,7 @@
 <canvas id="view"></canvas>
 <div class="title">
   <h1>light<span>js</span> · caustics</h1>
-  <div>spectral photon tracing + path-traced glass · <a href="./index.html">2D wave optics →</a></div>
+  <div>spectral photon tracing + path-traced glass · <a href="../">about lightjs →</a></div>
 </div>
 <div class="stats" id="stats"></div>
 <aside id="panel">
@@ -98,11 +98,21 @@
     <input id="grain" type="range" min="0" max="0.15" step="0.005" value="0.045">
   </div>
   <div class="field">
+    <label for="budget">Frame budget</label>
+    <select id="budget">
+      <option value="120" selected>120 fps</option>
+      <option value="144">144 fps</option>
+      <option value="60">60 fps</option>
+      <option value="0">Off: full frame every frame</option>
+    </select>
+  </div>
+  <div class="field">
     <label for="quality">Render scale <output id="qualOut"></output></label>
     <input id="quality" type="range" min="0.4" max="2" step="0.1" value="1">
   </div>
   <label class="check"><input type="checkbox" id="animate"> Animate light</label>
-  <div class="hint">Drag to orbit, scroll to zoom. The image refines over a few seconds when still.</div>
+  <label class="check"><input type="checkbox" id="uncapped"> Uncapped frame rate (benchmark)</label>
+  <div class="hint">Drag to orbit, scroll to zoom. The image refines over a few seconds when still. The frame budget keeps each frame within its GPU time by tracing fewer pixels per frame; still images converge to the same result. Browsers show at most one frame per display refresh: tick Uncapped to render back-to-back and see the real frame rate.</div>
 </aside>
 <script type="module" src="./caustics.js"></script>
 </body>

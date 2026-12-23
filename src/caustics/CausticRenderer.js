@@ -2,11 +2,16 @@ import { createContext, Program, createTexture, createFramebuffer } from '../gl.
 import { cieXYZ, xyzToLinearSRGB } from '../color.js';
 import { BK7 } from '../materials.js';
 import {
-  MAX_PRIMS, photonVS, photonFS, fullscreenVS, accumulateFS, renderFS, brightFS, blurFS, compositeFS,
+  MAX_PRIMS, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, renderFS, resolveFS, bakeFS,
+  brightFS, blurFS, compositeFS,
 } from './glsl.js';
 
 const DEG = Math.PI / 180;
 const LAMBDA_MIN = 390, LAMBDA_MAX = 700;
+const MAX_DIVISOR = 4;
+// Quality levels of the frame budget: [trace divisor, photon slices]. Higher
+// levels trace fewer pixels and spread photon passes over more frames.
+const LEVELS = [[1, 1], [1, 2], [2, 2], [2, 4], [3, 4], [3, 8], [4, 8]];
 
 /** Clamped linear-sRGB response of a wavelength (matches spectrumRGB in GLSL). */
 function spectrumRGB(nm) {
@@ -27,18 +32,33 @@ const sub = (a, b) => a.map((v, i) => v - b[i]);
 const norm = (a) => { const l = Math.hypot(...a); return a.map((v) => v / l); };
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
+/** Visit order of the pixels of a d x d block: spreads consecutive frames apart. */
+function blockOrder(d) {
+  const cells = [];
+  for (let y = 0; y < d; y++) for (let x = 0; x < d; x++) cells.push([x, y]);
+  // bit-reversal-like scramble: alternate far-apart cells
+  return cells.map((c, i) => ({ c, k: ((i * 0.6180339887) % 1) })).sort((a, b) => a.k - b.k).map((e) => e.c);
+}
+
 /**
  * Real-time spectral caustics in 3D.
  *
  * Light transport is split in two GPU passes that both converge progressively:
  *  1. Photon pass: a grid of rays from a directional light is traced through
- *     the glass (refraction, Fresnel loss, total internal reflection) at a few
- *     random wavelengths per frame. The grid is rasterised as a mesh onto the
- *     floor with intensity = source area / landed area, so caustics come out
- *     sharp instead of speckled.
+ *     the glass (refraction, Fresnel loss, total internal reflection), one
+ *     wavelength per pass. The grid is rasterised as a mesh onto the floor
+ *     with intensity = source area / landed area, so caustics come out sharp
+ *     instead of speckled.
  *  2. Camera pass: a spectral path tracer (one wavelength per sample) renders
  *     the glass with depth of field; the floor is lit by the caustic map.
  * Then bloom, lens chromatic aberration, ACES tone mapping, vignette and grain.
+ *
+ * Both tracers march a distance field baked into a 3D texture, refining with
+ * the exact field near surfaces. A frame budget (`targetFps`) keeps frames
+ * short: the measured frame interval drives a quality level, and when a full
+ * frame does not fit, the camera pass traces one pixel per 2x2 (3x3, 4x4)
+ * block per frame and the photon pass is spread over several frames. Still images converge to the
+ * same full-resolution result.
  */
 export class CausticRenderer {
   constructor(canvas, opts = {}) {
@@ -60,10 +80,14 @@ export class CausticRenderer {
       region: [-8, -6, 16, 16],
       causticResolution: 1024,
       photonGrid: 448,
-      wavelengthsPerFrame: 1,
       causticPasses: 360,
       renderScale: 1,
       maxSamples: 4096,
+      sdfVoxels: 8e6,
+      targetFps: 120,          // frame budget; 0 renders full quality every frame
+      uncapped: false,         // render back-to-back instead of once per display refresh (benchmarking)
+      traceDivisor: 'auto',    // or 1..4: trace one pixel per n x n block per frame
+      photonSlices: 'auto',    // or 1..8: frames one photon pass is spread over
       exposure: 1,
       bloom: 0.5,
       chromatic: 1,
@@ -77,22 +101,41 @@ export class CausticRenderer {
     }, opts);
 
     this.primitives = [];
-    this.samples = 0;
-    this.causticFrames = 0;
+    this.samples = 0;          // average samples per pixel since the last reset
+    this.causticFrames = 0;    // completed photon passes
     this.running = false;
     this.onBeforeFrame = null;
     this.onFrame = null;
-    this.stats = { fps: 0 };
+    this.stats = { fps: 0, divisor: 1, slices: 1, level: 0 };
     this._cwNorm = spectrumNorm();
     this._sceneSig = '';
+    this._geomSig = '';
+    this._geomChanges = 0;
     this._viewSig = '';
     this._cur = 0;
     this._ccur = 0;
+    this._frameNo = 0;
+    this._viewFrames = 0;      // camera frames since the last reset
+    this._divisor = 1;
+    this._blockStep = 0;
+    this._slices = 1;
+    this._slice = 0;
+    this._pass = null;
+    this._level = 0;           // frame-budget quality level (index into LEVELS)
+    this._dts = [];            // recent frame intervals, ms
+    this._hold = 0;            // frames to wait before the next level change
+    this._sinceChange = 0;
+    this._probeWait = 90;      // frames between attempts at a finer level (capped mode)
+    this._probing = false;
+    this._skipDts = 0;
 
     this.programs = {
+      photonTrace: new Program(gl, fullscreenVS, photonTraceFS),
       photon: new Program(gl, photonVS, photonFS),
       accumulate: new Program(gl, fullscreenVS, accumulateFS),
       render: new Program(gl, fullscreenVS, renderFS),
+      resolve: new Program(gl, fullscreenVS, resolveFS),
+      bake: new Program(gl, fullscreenVS, bakeFS),
       bright: new Program(gl, fullscreenVS, brightFS),
       blur: new Program(gl, fullscreenVS, blurFS),
       composite: new Program(gl, fullscreenVS, compositeFS),
@@ -146,24 +189,42 @@ export class CausticRenderer {
   start() {
     if (this.running) return;
     this.running = true;
-    let last = performance.now(), frames = 0, acc = 0;
-    const loop = (now) => {
+    const gl = this.gl;
+    const fences = [];
+    let last = performance.now(), prev = last, frames = 0;
+    const channel = new MessageChannel();
+    const tick = () => {
       if (!this.running) return;
+      if (this.uncapped) {
+        // keep at most two frames in flight so the count reflects frames the GPU finished
+        if (fences.length >= 2) {
+          if (gl.clientWaitSync(fences[0], 0, 0) === gl.TIMEOUT_EXPIRED) { channel.port2.postMessage(0); return; }
+          gl.deleteSync(fences.shift());
+        }
+      } else {
+        while (fences.length) gl.deleteSync(fences.shift());
+      }
+      const now = performance.now();
+      this._noteFrame(now - prev);
+      prev = now;
       if (this.onBeforeFrame) this.onBeforeFrame(now / 1000);
       this.frame(now / 1000);
+      if (this.uncapped) { fences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)); gl.flush(); }
       frames++;
-      acc += now - last;
-      last = now;
-      if (acc > 500) { this.stats.fps = (frames * 1000) / acc; frames = 0; acc = 0; }
+      if (now - last > 500) { this.stats.fps = (frames * 1000) / (now - last); frames = 0; last = now; }
       if (this.onFrame) this.onFrame(this);
-      this._raf = requestAnimationFrame(loop);
+      if (this.uncapped && !document.hidden) channel.port2.postMessage(0);
+      else this._raf = requestAnimationFrame(tick);
     };
-    this._raf = requestAnimationFrame(loop);
+    channel.port1.onmessage = tick;
+    this._channel = channel;
+    this._raf = requestAnimationFrame(tick);
   }
 
   stop() {
     this.running = false;
     cancelAnimationFrame(this._raf);
+    if (this._channel) { this._channel.port1.onmessage = null; this._channel = null; }
   }
 
   destroy() {
@@ -172,27 +233,123 @@ export class CausticRenderer {
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 
+  /** True once both the caustics and the image have fully converged (frames then only re-run post). */
+  get converged() {
+    return !this.animated && this.causticFrames >= this.causticPasses && this.samples >= this.maxSamples;
+  }
+
   /** Render one frame: refine caustics and the image, then post-process. */
   frame(time = performance.now() / 1000) {
     this._resize();
     const sceneSig = this._sceneSignature();
     if (sceneSig !== this._sceneSig) {
       this._sceneSig = sceneSig;
-      this.causticFrames = 0;
-      this.samples = 0;
+      // a static scene restarts its accumulation; an animated one blends changes in
+      if (!this.animated) this.reset();
       this._uploadScene();
+      // a one-off re-bake makes a slow frame that says nothing about the budget
+      // (animated scenes change every frame: that work is part of the budget)
+      if (!this.animated) this._skipDts = 3;
     }
     const viewSig = JSON.stringify([this.camera, this.aperture, this.focusOffset, this._rw, this._rh]);
     if (viewSig !== this._viewSig) {
       this._viewSig = viewSig;
-      this.samples = 0;
+      this._resetView();
     }
-    if (this.animated || this.causticFrames < this.causticPasses) this._photonPass();
-    if (this.animated || this.samples < this.maxSamples) this._renderPass();
+    const photons = this.animated || this.causticFrames < this.causticPasses;
+    const camera = this.animated || this.samples < this.maxSamples;
+    this._plan();
+    if (photons) this._photonStep();
+    if (camera) this._renderPass();
     this._post(time);
+    this._frameNo++;
+  }
+
+  /** Restart caustic and image accumulation (e.g. after switching scenes while animated). */
+  reset() {
+    this.causticFrames = 0;
+    this._slice = 0;
+    this._resetView();
+    // a new scene may be much cheaper or dearer: restart the budget near the fine end
+    // (a heavy scene steps up within a few frames)
+    this._level = Math.min(this._level, 1);
+    this._probeWait = 90;
+    this._probing = false;
+    this._dts.length = 0;
+    this._skipDts = 3;
   }
 
   // ------------------------------------------------------------- internals
+
+  _resetView() {
+    this.samples = 0;
+    this._viewFrames = 0;
+  }
+
+  /** This frame's trace divisor and photon slicing (frame-budget level, or fixed overrides). */
+  _plan() {
+    const [ld, ls] = this.targetFps > 0 ? LEVELS[this._level] : [1, 1];
+    const div = this.traceDivisor === 'auto' ? ld : Math.round(this.traceDivisor);
+    const slices = this.photonSlices === 'auto' ? ls : Math.round(this.photonSlices);
+    const d = Math.min(MAX_DIVISOR, Math.max(1, div));
+    if (d !== this._divisor) { this._divisor = d; this._blockStep = 0; this._order = null; }
+    if (this._slice === 0) this._slices = Math.min(8, Math.max(1, slices));
+    Object.assign(this.stats, { divisor: this._divisor, slices: this._slices, level: this._level });
+  }
+
+  /**
+   * Frame-budget controller, driven by real frame intervals (timer queries are
+   * unreliable on tile-based GPUs). Capped: the target is the display's refresh
+   * interval (or 1/targetFps if that is longer); frames that miss it raise the
+   * level, and finer levels are re-tried with back-off. Uncapped: the target is
+   * 1/targetFps; finer levels are taken when the measured rate clearly leaves
+   * room, and re-tried with back-off otherwise.
+   */
+  _noteFrame(dt) {
+    if (this.targetFps <= 0) return;
+    if (this._skipDts > 0) { this._skipDts--; return; }
+    if (!(dt > 0) || dt > 250) return;                 // tab switches, debugger pauses
+    const h = this._dts;
+    h.push(dt);
+    if (h.length > 120) h.shift();
+    if (!this.uncapped && h.length >= 30) {
+      const sorted = [...h].sort((a, b) => a - b);
+      this._refresh = Math.min(50, Math.max(4, sorted[Math.floor(sorted.length * 0.1)]));
+    }
+    // uncapped aims 10% above the target rate so it holds the target with margin
+    const target = this.uncapped ? 1000 / (this.targetFps * 1.1) : Math.max(this._refresh ?? 1000 / 60, 1000 / this.targetFps);
+    this._sinceChange++;
+    if (this._hold > 0) { this._hold--; return; }
+    const n = Math.min(8, h.length);
+    let recent = 0;
+    for (let i = h.length - n; i < h.length; i++) recent += h[i] / n;
+    const top = LEVELS.length - 1;
+    if (recent > target * (this.uncapped ? 1.05 : 1.2) && this._level < top) {
+      if (this._probing && this._sinceChange < 60) this._probeWait = Math.min(1800, this._probeWait * 2);
+      const steps = Math.max(1, Math.min(3, Math.ceil(Math.log2(recent / target))));
+      this._setLevel(Math.min(top, this._level + steps));
+      this._probing = false;
+      return;
+    }
+    if (this._level === 0) return;
+    if (this._probing && this._sinceChange >= 60) { this._probing = false; this._probeWait = 90; }
+    // a conservative estimate of the finer level's frame time (as if the whole frame scaled with the
+    // work) allows an immediate step; otherwise try it now and then, backing off after failures
+    const [d0, s0] = LEVELS[this._level], [d1, s1] = LEVELS[this._level - 1];
+    if (this.uncapped && recent * ((d0 * d0) / (d1 * d1)) * (s0 / s1) < target * 0.9) {
+      this._setLevel(this._level - 1);
+    } else if (this._sinceChange > this._probeWait) {
+      this._setLevel(this._level - 1);
+      this._probing = true;
+    }
+  }
+
+  _setLevel(level) {
+    this._level = level;
+    this._hold = 10;
+    this._sinceChange = 0;
+    this._dts.length = 0;
+  }
 
   _buildMesh() {
     const gl = this.gl;
@@ -222,6 +379,9 @@ export class CausticRenderer {
     this.causticFrameFb = createFramebuffer(gl, [this.causticFrame]);
     this.causticAcc = [createTexture(gl, C, C), createTexture(gl, C, C)];
     this.causticAccFb = this.causticAcc.map((t) => createFramebuffer(gl, [t]));
+    const N = this.photonGrid;
+    this.photonHits = createTexture(gl, N, N);
+    this.photonHitsFb = createFramebuffer(gl, [this.photonHits]);
   }
 
   _resize() {
@@ -235,11 +395,13 @@ export class CausticRenderer {
     if (rw === this._rw && rh === this._rh) return;
     this._rw = rw; this._rh = rh;
     if (this.viewAcc) {
-      [...this.viewAcc, this.bloomA, this.bloomB].forEach((t) => gl.deleteTexture(t));
-      [...this.viewAccFb, this.bloomAFb, this.bloomBFb].forEach((f) => gl.deleteFramebuffer(f));
+      [...this.viewAcc, this.sampleTex, this.bloomA, this.bloomB].forEach((t) => gl.deleteTexture(t));
+      [...this.viewAccFb, this.sampleFb, this.bloomAFb, this.bloomBFb].forEach((f) => gl.deleteFramebuffer(f));
     }
     this.viewAcc = [createTexture(gl, rw, rh), createTexture(gl, rw, rh)];
     this.viewAccFb = this.viewAcc.map((t) => createFramebuffer(gl, [t]));
+    this.sampleTex = createTexture(gl, rw, rh, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT });
+    this.sampleFb = createFramebuffer(gl, [this.sampleTex]);
     const bw = Math.max(16, rw >> 2), bh = Math.max(16, rh >> 2);
     this._bw = bw; this._bh = bh;
     const half = { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT, filter: gl.LINEAR };
@@ -247,7 +409,7 @@ export class CausticRenderer {
     this.bloomB = createTexture(gl, bw, bh, half);
     this.bloomAFb = createFramebuffer(gl, [this.bloomA]);
     this.bloomBFb = createFramebuffer(gl, [this.bloomB]);
-    this.samples = 0;
+    this._resetView();
   }
 
   _sceneSignature() {
@@ -260,7 +422,8 @@ export class CausticRenderer {
   _uploadScene() {
     const enc = this.primitives.map((p) => p.encode());
     const arr = () => new Float32Array(MAX_PRIMS * 4);
-    const U = { uPA: arr(), uPB: arr(), uPC: arr(), uPR0: arr(), uPR1: arr(), uPR2: arr(), uPBound: arr() };
+    const U = { uPA: arr(), uPB: arr(), uPC: arr(), uPR0: arr(), uPR1: arr(), uPR2: arr(), uPBound: arr(), uPBoxC: arr(), uPBoxE: arr() };
+    const pad = this.smooth + 0.03;
     enc.forEach((e, i) => {
       U.uPA.set(e.A, i * 4);
       U.uPB.set(e.B, i * 4);
@@ -269,24 +432,136 @@ export class CausticRenderer {
       U.uPR1.set([...e.rot[1], 0], i * 4);
       U.uPR2.set([...e.rot[2], 0], i * 4);
       U.uPBound.set(e.bound, i * 4);
+      U.uPBoxC.set([0, 1, 2].map((k) => (e.box[k] + e.box[k + 3]) / 2), i * 4);
+      U.uPBoxE.set([0, 1, 2].map((k) => (e.box[k + 3] - e.box[k]) / 2 + pad), i * 4);
     });
     const table = new Float32Array(32);
     for (let i = 0; i < 32; i++) table[i] = this.effectiveIndex(380 + (340 * i) / 31);
     this._top = Math.max(1, ...enc.map((e) => e.bound[1] + e.bound[3])) + 0.5;
-    for (const P of [this.programs.photon, this.programs.render]) {
+    for (const P of [this.programs.photonTrace, this.programs.render, this.programs.bake]) {
       P.use();
       for (const [k, v] of Object.entries(U)) P.set(k, v);
       P.set('uPrimCount', enc.length);
       P.set('uSmooth', this.smooth);
       P.set('uNTable', table);
     }
+    const geomSig = JSON.stringify([enc, this.smooth]);
+    if (geomSig !== this._geomSig) {
+      this._geomSig = geomSig;
+      this._geomChanges++;
+      this._bakeSdf(enc);
+    }
   }
 
-  _photonPass() {
+  /**
+   * Bake the scene's distance field into a 3D texture over the glass's bounding
+   * box. Geometry that changes every frame (animated ripples) gets a coarser
+   * grid so re-baking stays cheap.
+   */
+  _bakeSdf(enc) {
     const gl = this.gl;
-    const P = this.programs.photon;
-    const C = this.causticResolution;
+    const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (const e of enc) for (let i = 0; i < 3; i++) {
+      box[i] = Math.min(box[i], e.box[i]);
+      box[i + 3] = Math.max(box[i + 3], e.box[i + 3]);
+    }
+    if (!enc.length) box.splice(0, 6, -1, -1, -1, 1, 1, 1);
+    const pad = this.smooth + 0.05;
+    for (let i = 0; i < 3; i++) { box[i] -= pad; box[i + 3] += pad; }
+    box[1] = Math.max(box[1], -0.1);                     // nothing below the floor is ever seen
+    box[4] = Math.max(box[4], box[1] + 0.2);
+    const size = [box[3] - box[0], box[4] - box[1], box[5] - box[2]];
+    const animatedGeom = this._geomChanges > 3 && this.animated;
+    const budget = animatedGeom ? this.sdfVoxels / 6 : this.sdfVoxels;
+    const maxDim = Math.min(512, gl.getParameter(gl.MAX_3D_TEXTURE_SIZE));
+    const h = Math.cbrt((size[0] * size[1] * size[2]) / budget);
+    const dims = size.map((s) => Math.max(4, Math.min(maxDim, Math.ceil(s / h) + 1)));
+    const step = size.map((s, i) => s / (dims[i] - 1));
+    const key = dims.join('x');
+    if (this._sdfKey !== key) {
+      if (this.sdfTex) gl.deleteTexture(this.sdfTex);
+      this.sdfTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_3D, this.sdfTex);
+      gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R16F, dims[0], dims[1], dims[2]);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+        [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) {
+        gl.texParameteri(gl.TEXTURE_3D, k, v);
+      }
+      this._sdfKey = key;
+      this._bakeFb ??= gl.createFramebuffer();
+    }
+    const B = this.programs.bake;
+    B.use();
+    B.set('uBakeMin', box.slice(0, 3));
+    B.set('uBakeStep', step);
+    gl.bindVertexArray(this.emptyVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this._bakeFb);
+    gl.viewport(0, 0, dims[0], dims[1]);
+    for (let z = 0; z < dims[2]; z++) {
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.sdfTex, 0, z);
+      B.set('uSlice', z);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    const voxel = Math.max(...step);
+    this.sdfInfo = { dims, voxel, box };
+    for (const P of [this.programs.photonTrace, this.programs.render]) {
+      P.use();
+      P.set('uSdfMin', box.slice(0, 3));
+      P.set('uSdfMax', box.slice(3));
+      P.set('uSdfScale', dims.map((n, i) => (n - 1) / (size[i] * n)));
+      P.set('uSdfOffset', dims.map((n) => 0.5 / n));
+      P.set('uSdfBand', 0.6 * voxel);
+      P.set('uSdfMargin', 0.25 * voxel);
+    }
+  }
+
+  /** Trace one slice of the current photon pass; splat and accumulate when the pass is complete. */
+  _photonStep() {
+    const gl = this.gl;
+    const T = this.programs.photonTrace;
+    const N = this.photonGrid;
+    if (this._slice === 0) {
+      // golden-ratio sequence: evenly covers the spectrum across passes
+      const u = (0.5 + this.causticFrames * 0.6180339887) % 1;
+      const nm = LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * u;
+      this._pass = {
+        ior: this.effectiveIndex(nm),
+        rgb: spectrumRGB(nm).map((v, i) => v / this._cwNorm[i]),
+        jitter: [Math.random(), Math.random()],
+      };
+    }
+    const S = this._slices;
+    const y0 = Math.floor((N * this._slice) / S), y1 = Math.floor((N * (this._slice + 1)) / S);
+
+    // 1. trace this slice of photons in a fragment pass (each photon once, coherent)
+    T.use();
+    T.texture('uSdfTex', this.sdfTex, 3, gl.TEXTURE_3D);
+    T.set('uGridN', N);
+    T.set('uRegion', this.region);
+    T.set('uLightDir', this.lightDir);
+    T.set('uTop', this._top);
+    T.set('uIor', this._pass.ior);
+    T.set('uJitter', this._pass.jitter);
+    gl.bindVertexArray(this.emptyVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.photonHitsFb);
+    gl.viewport(0, 0, N, N);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, y0, N, y1 - y0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.SCISSOR_TEST);
+    if (++this._slice < S) return;
+    this._slice = 0;
+
+    // 2. splat the photon grid as a mesh into the caustic map, then accumulate
+    const P = this.programs.photon, C = this.causticResolution;
     P.use();
+    P.texture('uHits', this.photonHits, 0);
+    P.set('uGridN', N);
+    P.set('uRegion', this.region);
+    P.set('uJitter', this._pass.jitter);
+    P.set('uColor', this._pass.rgb);
     gl.bindVertexArray(this.meshVao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticFrameFb);
     gl.viewport(0, 0, C, C);
@@ -294,28 +569,15 @@ export class CausticRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE);
-    P.set('uGridN', this.photonGrid);
-    P.set('uRegion', this.region);
-    P.set('uLightDir', this.lightDir);
-    P.set('uTop', this._top);
-    const K = this.wavelengthsPerFrame;
-    for (let k = 0; k < K; k++) {
-      // golden-ratio sequence: evenly covers the spectrum across frames
-      const u = (0.5 + (this.causticFrames * K + k) * 0.6180339887) % 1;
-      const nm = LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * u;
-      const rgb = spectrumRGB(nm).map((v, i) => v / this._cwNorm[i] / K);
-      P.set('uIor', this.effectiveIndex(nm));
-      P.set('uColor', rgb);
-      P.set('uJitter', [Math.random(), Math.random()]);
-      gl.drawElements(gl.TRIANGLES, this.meshCount, gl.UNSIGNED_INT, 0);
-    }
+    gl.drawElements(gl.TRIANGLES, this.meshCount, gl.UNSIGNED_INT, 0);
     gl.disable(gl.BLEND);
 
     const A = this.programs.accumulate;
     A.use();
     gl.bindVertexArray(this.emptyVao);
     const n = this.causticFrames;
-    const blend = this.animated ? Math.max(1 / (n + 1), 0.3) : 1 / (n + 1);
+    // when animated, average over ~8 passes so the single-wavelength passes blend to white
+    const blend = this.animated ? Math.max(1 / (n + 1), 0.12) : 1 / (n + 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticAccFb[1 - this._ccur]);
     A.texture('uPrev', this.causticAcc[this._ccur], 0);
     A.texture('uFrame', this.causticFrame, 1);
@@ -325,22 +587,29 @@ export class CausticRenderer {
     this.causticFrames++;
   }
 
+  /** Trace one pixel per divisor x divisor block, then resolve into the accumulation. */
   _renderPass() {
     const gl = this.gl;
+    const D = this._divisor;
+    this._order ??= blockOrder(D);
+    const offset = this._order[this._blockStep % this._order.length];
+    this._blockStep++;
+    const sw = Math.ceil(this._rw / D), sh = Math.ceil(this._rh / D);
+
     const P = this.programs.render;
     const cam = this.cameraBasis();
     P.use();
     gl.bindVertexArray(this.emptyVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.viewAccFb[1 - this._cur]);
-    gl.viewport(0, 0, this._rw, this._rh);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sampleFb);
+    gl.viewport(0, 0, sw, sh);
     P.texture('uCaustic', this.causticAcc[this._ccur], 0);
-    P.texture('uPrev', this.viewAcc[this._cur], 1);
+    P.texture('uSdfTex', this.sdfTex, 3, gl.TEXTURE_3D);
     P.set('uCausticSize', [this.causticResolution, this.causticResolution]);
     P.set('uRegion', this.region);
-    const n = this.samples;
-    P.set('uBlend', this.animated ? Math.max(1 / (n + 1), 0.25) : 1 / (n + 1));
     P.set('uRes', [this._rw, this._rh]);
-    P.set('uFrame', (this._frameNo = (this._frameNo ?? 0) + 1));
+    P.set('uDiv', D);
+    P.set('uOffset', offset);
+    P.set('uFrame', this._frameNo + 1);
     P.set('uCamPos', cam.pos);
     P.set('uCamRight', cam.right);
     P.set('uCamUp', cam.up);
@@ -356,8 +625,23 @@ export class CausticRenderer {
     P.set('uAbsorb', this.absorption);
     P.set('uFloorTone', this.floorTone);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    const R = this.programs.resolve;
+    R.use();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.viewAccFb[1 - this._cur]);
+    gl.viewport(0, 0, this._rw, this._rh);
+    R.texture('uPrev', this.viewAcc[this._cur], 0);
+    R.texture('uSample', this.sampleTex, 1);
+    R.set('uDiv', D);
+    R.set('uOffset', offset);
+    R.set('uSampleSize', [sw, sh]);
+    R.set('uReset', this._viewFrames === 0);
+    // when animated, keep the same response per second however sparse the tracing is
+    R.set('uMinBlend', this.animated ? 1 - Math.pow(0.75, D * D) : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
     this._cur = 1 - this._cur;
-    this.samples++;
+    this._viewFrames++;
+    this.samples += 1 / (D * D);
   }
 
   _post(time) {
@@ -403,4 +687,3 @@ export class CausticRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 }
-

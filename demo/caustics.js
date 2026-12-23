@@ -66,6 +66,7 @@ function loadPreset(name) {
   r.lightIntensity = p.intensity ?? 1.6;
   r.lightColor = p.color ?? [1, 0.93, 0.85];
   r.region = [-8, -6, 16, 16];
+  r.reset();
   $('elev').value = p.light[0];
   $('azim').value = p.light[1];
   $('disp').value = p.dispersion;
@@ -88,6 +89,7 @@ function apply() {
   r.bloom = Number($('bloom').value);
   r.grain = Number($('grain').value);
   r.renderScale = Number($('quality').value);
+  r.targetFps = Number($('budget').value);
   $('dispOut').textContent = r.dispersionScale === 1 ? 'real' : r.dispersionScale === 0 ? 'off' : `×${r.dispersionScale}`;
   $('elevOut').textContent = `${r.lightElevation}°`;
   $('azimOut').textContent = `${baseAzimuth}°`;
@@ -104,6 +106,7 @@ for (const el of document.querySelectorAll('aside input[type=range], aside selec
   el.addEventListener('input', apply);
 }
 $('animate').addEventListener('change', (e) => { r.animated = e.target.checked; apply(); });
+$('uncapped').addEventListener('change', (e) => { r.uncapped = e.target.checked; });
 $('collapse').addEventListener('click', () => {
   const c = $('panel').classList.toggle('collapsed');
   $('collapse').textContent = c ? '+' : '–';
@@ -138,9 +141,12 @@ canvas.addEventListener('wheel', (e) => {
 let n = 0;
 r.onFrame = () => {
   if (n++ % 10) return;
-  const conv = r.animated ? 'live' : `${r.samples} samples`;
-  $('stats').textContent = `${r.stats.fps.toFixed(0)} fps · ${conv} · caustic passes ${r.causticFrames} · ` +
-    `${(r.photonGrid ** 2 / 1e3).toFixed(0)}k photons × ${r.wavelengthsPerFrame} λ per frame`;
+  const s = r.stats;
+  const conv = r.animated ? 'live' : r.converged ? 'converged' : `${Math.floor(r.samples)} samples/px`;
+  const fps = r.uncapped ? `${s.fps.toFixed(0)} fps (uncapped)` : `${s.fps.toFixed(0)} fps`;
+  const sparse = s.divisor > 1 ? ` · tracing 1/${s.divisor * s.divisor} of pixels per frame` : '';
+  const sliced = s.slices > 1 && r.causticFrames < r.causticPasses ? ` · photon pass over ${s.slices} frames` : '';
+  $('stats').textContent = `${fps}${sparse}${sliced} · ${conv} · caustic passes ${r.causticFrames}`;
 };
 
 window.caustics = r;

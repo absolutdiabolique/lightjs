@@ -15,8 +15,21 @@ uniform vec4 uPR0[MAX_PRIMS];   // world -> local rotation rows; uPR0.w = type
 uniform vec4 uPR1[MAX_PRIMS];
 uniform vec4 uPR2[MAX_PRIMS];
 uniform vec4 uPBound[MAX_PRIMS];
+uniform vec4 uPBoxC[MAX_PRIMS];   // tight world AABB: centre
+uniform vec4 uPBoxE[MAX_PRIMS];   // half extents (padded for smoothing)
 uniform float uSmooth;
 uniform float uNTable[32];      // refractive index, 380..720 nm
+
+// Baked copy of sdScene in a 3D texture: marching takes big steps with one
+// texture fetch, and only switches to the exact field within uSdfBand of a
+// surface (and for normals), so surfaces and refraction stay exact.
+uniform highp sampler3D uSdfTex;
+uniform vec3 uSdfMin;           // world position of the first texel centre
+uniform vec3 uSdfMax;           // world position of the last texel centre
+uniform vec3 uSdfScale;         // world -> texture coordinate scale
+uniform vec3 uSdfOffset;        // half-texel offset
+uniform float uSdfBand;         // switch to the exact field below this distance
+uniform float uSdfMargin;       // safety margin subtracted from coarse steps
 
 float smin(float a, float b, float k) {
   if (k <= 0.0) return min(a, b);
@@ -79,7 +92,9 @@ float primSDF(int i, vec3 p) {
     float dy = max(q.y - (0.5 * B.y + disp), -0.5 * B.y - q.y);
     vec2 dxz = abs(q.xz) - B.xz + B.w;
     vec3 d = vec3(dxz.x, dy, dxz.y);
-    return (length(max(d, 0.0)) + min(max(d.x, max(d.y, d.z)), 0.0) - B.w) * 0.6;
+    // a heightfield's distance is overestimated by up to sqrt(1 + slope^2); the slope is at most 3.59 A f
+    float g = 3.59 * abs(C.x) * f;
+    return (length(max(d, 0.0)) + min(max(d.x, max(d.y, d.z)), 0.0) - B.w) * inversesqrt(1.0 + g * g);
   }
 }
 
@@ -87,60 +102,110 @@ float sdScene(vec3 p) {
   float d = 1e5;
   for (int i = 0; i < MAX_PRIMS; i++) {
     if (i >= uPrimCount) break;
-    vec4 bs = uPBound[i];
-    float db = length(p - bs.xyz) - bs.w;
+    vec3 qb = abs(p - uPBoxC[i].xyz) - uPBoxE[i].xyz;
+    float db = length(max(qb, 0.0));
     float di = db > max(d, 0.0) + 0.3 ? db : primSDF(i, p);
     d = smin(d, di, uSmooth);
   }
   return d;
 }
 
-vec3 calcNormal(vec3 p) {
-  const vec2 k = vec2(1.0, -1.0);
-  const float h = 6e-4;
-  return normalize(k.xyy * sdScene(p + k.xyy * h) + k.yyx * sdScene(p + k.yyx * h) +
-                   k.yxy * sdScene(p + k.yxy * h) + k.xxx * sdScene(p + k.xxx * h));
+// Lower bound of sdScene from the baked texture (valid outside the box too).
+float sdCoarse(vec3 p) {
+  vec3 c = clamp(p, uSdfMin, uSdfMax);
+  float d = texture(uSdfTex, (c - uSdfMin) * uSdfScale + uSdfOffset).r;
+  float o = length(p - c);
+  return o > 0.0 ? max(o, d - o) : d;
 }
 
-// March from outside the glass; returns hit distance or -1. Rays are first
-// clipped against the primitives' bounding spheres, so most rays (floor,
-// background) skip marching entirely.
-float marchOutside(vec3 ro, vec3 rd, float tmax) {
-  float t0 = 1e9, t1 = -1.0;
+// ---- Tracer state machine -------------------------------------------------
+// Every iteration of a tracer loop does exactly ONE distance evaluation: a
+// coarse step through the baked field, an exact step near a surface, or one
+// of the four tetrahedral samples of the surface normal. Keeping a single
+// call site for sdScene keeps the shader small (instruction cache) and keeps
+// neighbouring pixels in lockstep, which is what makes the GPU fast here.
+const int TR_CONTINUE = 0, TR_HIT = 1, TR_ESCAPED = 2, TR_LOST = 3;
+const vec3 TETRA[4] = vec3[4](vec3(1.0, -1.0, -1.0), vec3(-1.0, -1.0, 1.0), vec3(-1.0, 1.0, -1.0), vec3(1.0));
+const float NORMAL_H = 6e-4;
+
+struct Tracer {
+  vec3 ro, rd;      // current segment
+  bool inside;      // inside the glass?
+  bool begin;       // segment needs (re)initialising
+  int mode;         // 0 = marching, 1..4 = sampling the normal
+  float t, tEnd;    // march distance and segment end
+  vec3 hitP, nacc;
+  float dsum;
+  vec3 p, n;        // on TR_HIT: surface point and outward normal; t = segment length
+};
+
+Tracer tracerStart(vec3 ro, vec3 rd) {
+  Tracer tr;
+  tr.ro = ro; tr.rd = rd; tr.inside = false; tr.begin = true; tr.mode = 0;
+  tr.t = 0.0; tr.tEnd = 0.0; tr.hitP = vec3(0.0); tr.nacc = vec3(0.0); tr.dsum = 0.0;
+  tr.p = vec3(0.0); tr.n = vec3(0.0, 1.0, 0.0);
+  return tr;
+}
+
+// Clip an outside ray to where it could meet glass (bounding spheres and the
+// baked field's box), ending at the floor. False if it cannot meet glass.
+bool clipToGlass(vec3 ro, vec3 rd, out float t0, out float t1) {
+  float tFloor = rd.y < -1e-4 ? -ro.y / rd.y : 80.0;
+  vec3 safe = mix(vec3(1e-8), rd, step(1e-8, abs(rd)));
+  vec3 inv = 1.0 / safe;
+  t0 = 1e9; t1 = -1.0;
   for (int i = 0; i < MAX_PRIMS; i++) {
     if (i >= uPrimCount) break;
-    vec4 bs = uPBound[i];
-    vec3 oc = ro - bs.xyz;
-    float b = dot(oc, rd);
-    float R = bs.w + uSmooth + 0.02;
-    float h = b * b - (dot(oc, oc) - R * R);
-    if (h < 0.0) continue;
-    h = sqrt(h);
-    t0 = min(t0, max(-b - h, 0.0));
-    t1 = max(t1, -b + h);
+    vec3 ta = (uPBoxC[i].xyz - uPBoxE[i].xyz - ro) * inv;
+    vec3 tb = (uPBoxC[i].xyz + uPBoxE[i].xyz - ro) * inv;
+    vec3 tn = min(ta, tb), tf = max(ta, tb);
+    float a = max(max(tn.x, tn.y), max(tn.z, 0.0));
+    float b = min(min(tf.x, tf.y), tf.z);
+    if (b < a) continue;
+    t0 = min(t0, a);
+    t1 = max(t1, b);
   }
-  if (t1 < 0.0 || t0 > tmax) return -1.0;
-  tmax = min(tmax, t1);
-  float t = t0;
-  for (int i = 0; i < 160; i++) {
-    float d = sdScene(ro + rd * t);
-    if (d < 3e-4 * (1.0 + t)) return t;
-    t += d * 0.9;
-    if (t > tmax) break;
-  }
-  return -1.0;
+  t1 = min(t1, tFloor);
+  return t1 >= t0 && t1 >= 0.0;
 }
 
-// March from inside the glass to the exit surface.
-float marchInside(vec3 ro, vec3 rd) {
-  float t = 0.0;
-  for (int i = 0; i < 120; i++) {
-    float d = -sdScene(ro + rd * t);
-    if (d < 3e-4) return t;
-    t += max(d * 0.9, 1e-3);
-    if (t > 40.0) break;
+int tracerStep(inout Tracer tr) {
+  if (tr.begin) {
+    tr.begin = false;
+    tr.mode = 0;
+    if (tr.inside) { tr.t = 0.0; tr.tEnd = 40.0; }
+    else if (!clipToGlass(tr.ro, tr.rd, tr.t, tr.tEnd)) return TR_ESCAPED;
   }
-  return t;
+  float s = tr.inside ? -1.0 : 1.0;
+  vec3 q;
+  if (tr.mode == 0) {
+    q = tr.ro + tr.rd * tr.t;
+    float dc = s * sdCoarse(q);
+    if (dc > uSdfBand) {
+      tr.t += dc - uSdfMargin;
+      return tr.t > tr.tEnd ? (tr.inside ? TR_LOST : TR_ESCAPED) : TR_CONTINUE;
+    }
+  } else {
+    q = tr.hitP + TETRA[tr.mode - 1] * NORMAL_H;
+  }
+  float d = sdScene(q);                       // the only call site
+  if (tr.mode == 0) {
+    d *= s;
+    if (d < 3e-4 * (tr.inside ? 1.0 : 1.0 + tr.t)) {
+      tr.hitP = q; tr.mode = 1; tr.nacc = vec3(0.0); tr.dsum = 0.0;
+      return TR_CONTINUE;
+    }
+    tr.t += tr.inside ? max(d * 0.9, 1e-3) : d * 0.9;
+    return tr.t > tr.tEnd ? (tr.inside ? TR_LOST : TR_ESCAPED) : TR_CONTINUE;
+  }
+  tr.nacc += TETRA[tr.mode - 1] * d;
+  tr.dsum += d;
+  tr.mode++;
+  if (tr.mode < 5) return TR_CONTINUE;
+  tr.n = normalize(tr.nacc);
+  tr.p = tr.hitP - tr.n * (0.25 * tr.dsum);   // snap onto the surface (mean of the samples ~ sdScene(hitP))
+  tr.mode = 0;
+  return TR_HIT;
 }
 
 float fresnel(float cosi, float etai, float etat) {
@@ -182,7 +247,7 @@ vec3 spectrumRGB(float nm) {
 // are rasterised into the caustic map with intensity = source area / landed
 // area, which gives sharp, noise-free caustics.
 // ---------------------------------------------------------------------------
-export const photonVS = /* glsl */ `#version 300 es
+export const photonTraceFS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 ${sceneGLSL}
@@ -192,71 +257,80 @@ uniform vec4 uRegion;      // min x, min z, size x, size z
 uniform vec3 uLightDir;    // direction light travels (y < 0)
 uniform float uTop;
 uniform float uIor;
-out vec2 vOld;
-out vec2 vNew;
-out float vEnergy;
-out float vCode;
+out vec4 oHit;             // landed x, landed z, energy, path code
 
 void main() {
-  int i = gl_VertexID % uGridN;
-  int j = gl_VertexID / uGridN;
-  vec2 uv = (vec2(i, j) + uJitter) / float(uGridN - 1);
+  ivec2 ij = ivec2(gl_FragCoord.xy);
+  vec2 uv = (vec2(ij) + uJitter) / float(uGridN - 1);
   vec2 fp = uRegion.xy + uv * uRegion.zw;
   vec3 rd = uLightDir;
   vec3 ro = vec3(fp.x, 0.0, fp.y) - rd * (uTop / -rd.y);
   float energy = 1.0;
-  float code = 0.0;
+  float code = 0.0;          // number of glass entries: triangles mixing paths are dropped
 
-  // Flat state machine (one call site per march / normal keeps compile times low).
-  bool inside = false;
-  bool dead = false;
-  for (int it = 0; it < 40; it++) {
-    float t;
-    if (!inside) {
-      if (rd.y > -1e-3) { dead = true; break; }
-      t = marchOutside(ro, rd, -ro.y / rd.y);
-      if (t < 0.0) break;                     // reached the floor
-    } else {
-      t = marchInside(ro, rd);
-    }
-    vec3 p = ro + rd * t;
-    vec3 n = calcNormal(p);
-    p -= n * sdScene(p);                      // snap onto the surface so the offsets below are reliable
-    if (!inside) {
-      if (code > 2.5) { dead = true; break; } // at most three glass entries
-      energy *= 1.0 - fresnel(dot(rd, n), 1.0, uIor);
-      rd = refract(rd, n, 1.0 / uIor);
-      ro = p - n * 2e-3;
-      inside = true;
+  Tracer tr = tracerStart(ro, rd);
+  int status = TR_LOST;
+  int events = 0;
+  for (int it = 0; it < 320; it++) {
+    int ev = tracerStep(tr);
+    if (ev == TR_CONTINUE) continue;
+    if (ev != TR_HIT) { status = ev; break; }
+    vec3 n = tr.n, p = tr.p;
+    if (!tr.inside) {
+      if (code > 2.5) break;                  // at most three glass entries
+      energy *= 1.0 - fresnel(dot(tr.rd, n), 1.0, uIor);
+      tr.rd = refract(tr.rd, n, 1.0 / uIor);
+      tr.ro = p - n * 2e-3;
+      tr.inside = true;
       code += 1.0;
     } else {
-      vec3 rr = refract(rd, -n, uIor);
+      vec3 rr = refract(tr.rd, -n, uIor);
       if (dot(rr, rr) < 1e-6) {               // total internal reflection: light guided along the glass
-        rd = reflect(rd, -n);
-        ro = p - n * 2e-3;
+        tr.rd = reflect(tr.rd, -n);
+        tr.ro = p - n * 2e-3;
       } else {
-        energy *= 1.0 - fresnel(dot(rd, n), uIor, 1.0);
-        rd = rr;
-        ro = p + n * 2e-3;
-        inside = false;
+        energy *= 1.0 - fresnel(dot(tr.rd, n), uIor, 1.0);
+        tr.rd = rr;
+        tr.ro = p + n * 2e-3;
+        tr.inside = false;
       }
     }
+    tr.begin = true;
+    if (++events >= 40) break;
   }
-  if (inside || dead) { energy = 0.0; code = 999.0; }
 
   vec2 hit = fp;
-  if (rd.y < -1e-3) {
-    vec3 h = ro + rd * (-ro.y / rd.y);
-    hit = h.xz;
+  if (status == TR_ESCAPED && tr.rd.y < -1e-3) {
+    hit = (tr.ro + tr.rd * (-tr.ro.y / tr.rd.y)).xz;
   } else {
     energy = 0.0;
     code = 999.0;
   }
-  vOld = fp;
-  vNew = hit;
-  vEnergy = energy;
-  vCode = code;
-  gl_Position = vec4((hit - uRegion.xy) / uRegion.zw * 2.0 - 1.0, 0.0, 1.0);
+  oHit = vec4(hit, energy, code);
+}`;
+
+// Mesh pass: one vertex per traced photon; triangles of the photon grid are
+// rasterised into the caustic map with intensity = source area / landed area.
+export const photonVS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D uHits;
+uniform int uGridN;
+uniform vec2 uJitter;
+uniform vec4 uRegion;
+out vec2 vOld;
+out vec2 vNew;
+out float vEnergy;
+out float vCode;
+void main() {
+  ivec2 ij = ivec2(gl_VertexID % uGridN, gl_VertexID / uGridN);
+  vec4 h = texelFetch(uHits, ij, 0);
+  vec2 uv = (vec2(ij) + uJitter) / float(uGridN - 1);
+  vOld = uRegion.xy + uv * uRegion.zw;
+  vNew = h.xy;
+  vEnergy = h.z;
+  vCode = h.w;
+  gl_Position = vec4((h.xy - uRegion.xy) / uRegion.zw * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
 export const photonFS = /* glsl */ `#version 300 es
@@ -275,7 +349,10 @@ void main() {
   float oldA = abs(ox.x * oy.y - ox.y * oy.x);
   float newA = abs(nx.x * ny.y - nx.y * ny.x);
   float I = min(oldA / max(newA, 1e-14), 250.0);
-  oColor = vec4(uColor * I * vEnergy, 1.0);
+  // light that never touched glass is the same at every wavelength: splat it white
+  // (the mean of uColor over the spectrum); only light through glass is dispersed
+  vec3 c = vCode < 0.5 ? vec3(1.0) : uColor;
+  oColor = vec4(c * I * vEnergy, 1.0);
 }`;
 
 export const fullscreenVS = /* glsl */ `#version 300 es
@@ -284,6 +361,20 @@ void main() {
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
   vUv = p;
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// Bakes sdScene into one z-slice of the 3D distance texture.
+export const bakeFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+${sceneGLSL}
+uniform vec3 uBakeMin;
+uniform vec3 uBakeStep;
+uniform float uSlice;
+out vec4 o;
+void main() {
+  vec3 p = uBakeMin + vec3(gl_FragCoord.xy - 0.5, uSlice) * uBakeStep;
+  o = vec4(sdScene(p), 0.0, 0.0, 1.0);
 }`;
 
 // Running average of a per-frame texture into an accumulation buffer.
@@ -310,9 +401,9 @@ ${sceneGLSL}
 uniform sampler2D uCaustic;
 uniform vec2 uCausticSize;
 uniform vec4 uRegion;
-uniform sampler2D uPrev;
-uniform float uBlend;
-uniform vec2 uRes;
+uniform vec2 uRes;           // full render resolution
+uniform int uDiv;            // trace one pixel per uDiv x uDiv block this frame...
+uniform ivec2 uOffset;       // ...namely this one
 uniform float uFrame;
 uniform vec3 uCamPos;
 uniform vec3 uCamRight, uCamUp, uCamFwd;
@@ -384,14 +475,16 @@ vec3 envRadiance(vec3 rd) {
 }
 
 void main() {
-  rngState = uint(gl_FragCoord.x) * 1973u + uint(gl_FragCoord.y) * 9277u + uint(uFrame) * 26699u + 1u;
+  ivec2 pix = ivec2(gl_FragCoord.xy) * uDiv + uOffset;     // full-resolution pixel traced by this fragment
+  if (pix.x >= int(uRes.x) || pix.y >= int(uRes.y)) { oColor = vec4(0.0); return; }
+  rngState = uint(pix.x) * 1973u + uint(pix.y) * 9277u + uint(uFrame) * 26699u + 1u;
   rnd(); rnd();
 
   float lambda = 390.0 + 310.0 * rnd();
   float ior = iorAt(lambda);
   vec3 cw = spectrumRGB(lambda) / uCWNorm;
 
-  vec2 px = gl_FragCoord.xy + vec2(rnd(), rnd()) - 0.5;
+  vec2 px = vec2(pix) + vec2(rnd(), rnd());
   vec2 ndc = (px / uRes) * 2.0 - 1.0;
   ndc.x *= uRes.x / uRes.y;
   vec3 dir = normalize(uCamFwd + (uCamRight * ndc.x + uCamUp * ndc.y) * uTanHalfFov);
@@ -403,38 +496,77 @@ void main() {
 
   float tp = 1.0;
   vec3 col = vec3(0.0);
-  bool inside = false;
-  for (int b = 0; b < 16; b++) {
-    float t;
-    if (!inside) {
-      float tFloor = rd.y < -1e-4 ? -ro.y / rd.y : 1e9;
-      t = marchOutside(ro, rd, min(tFloor, 80.0));
-      if (t < 0.0) {
-        if (tFloor < 1e8) col += tp * floorRadiance(ro + rd * tFloor, cw);
-        else col += tp * envRadiance(rd) * cw;
-        break;
-      }
+  Tracer tr = tracerStart(ro, rd);
+  int status = TR_LOST;
+  int bounces = 0;
+  // Only refraction depends on the wavelength. A path that never refracts carries
+  // every wavelength at once (white, the mean of cw), which removes colour noise
+  // from the floor and reflections; refracted paths keep their single wavelength.
+  bool dispersed = false;
+  for (int it = 0; it < 320; it++) {
+    int ev = tracerStep(tr);
+    if (ev == TR_CONTINUE) continue;
+    if (ev != TR_HIT) { status = ev; break; }
+    vec3 n = tr.n, p = tr.p;
+    if (!tr.inside) {
+      float F = fresnel(dot(tr.rd, n), 1.0, dispersed ? ior : uNTable[15]);
+      if (rnd() < F) { tr.rd = reflect(tr.rd, n); tr.ro = p + n * 2e-3; }
+      else { tr.rd = refract(tr.rd, n, 1.0 / ior); tr.ro = p - n * 2e-3; tr.inside = true; dispersed = true; }
     } else {
-      t = marchInside(ro, rd);
-      tp *= exp(-uAbsorb * t);
+      tp *= exp(-uAbsorb * tr.t);
+      vec3 rr = refract(tr.rd, -n, ior);
+      float F = fresnel(dot(tr.rd, n), ior, 1.0);
+      if (dot(rr, rr) < 1e-6 || rnd() < F) { tr.rd = reflect(tr.rd, -n); tr.ro = p - n * 2e-3; }
+      else { tr.rd = rr; tr.ro = p + n * 2e-3; tr.inside = false; }
     }
-    vec3 p = ro + rd * t;
-    vec3 n = calcNormal(p);
-    p -= n * sdScene(p);
-    if (!inside) {
-      float F = fresnel(dot(rd, n), 1.0, ior);
-      if (rnd() < F) { rd = reflect(rd, n); ro = p + n * 2e-3; }
-      else { rd = refract(rd, n, 1.0 / ior); ro = p - n * 2e-3; inside = true; }
-    } else {
-      vec3 rr = refract(rd, -n, ior);
-      float F = fresnel(dot(rd, n), ior, 1.0);
-      if (dot(rr, rr) < 1e-6 || rnd() < F) { rd = reflect(rd, -n); ro = p - n * 2e-3; }
-      else { rd = rr; ro = p + n * 2e-3; inside = false; }
-    }
+    tr.begin = true;
+    if (++bounces >= 12) break;
+  }
+  if (status == TR_ESCAPED) {
+    vec3 w = dispersed ? cw : vec3(1.0);
+    if (tr.rd.y < -1e-4) col = tp * floorRadiance(tr.ro + tr.rd * (-tr.ro.y / tr.rd.y), w);
+    else col = tp * envRadiance(tr.rd) * w;
   }
   col = min(col, vec3(40.0));   // tame rare fireflies
-  vec3 prev = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
-  oColor = vec4(mix(prev, col, uBlend), 1.0);
+  oColor = vec4(col, 1.0);
+}`;
+
+// Resolve: blend this frame's samples into the full-resolution accumulation.
+// rgb = running mean, a = that pixel's sample count. Pixels not traced yet
+// since the last reset show an upsampled preview from this frame's samples.
+export const resolveFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uPrev;
+uniform sampler2D uSample;
+uniform int uDiv;
+uniform ivec2 uOffset;
+uniform ivec2 uSampleSize;
+uniform bool uReset;
+uniform float uMinBlend;     // > 0 keeps the image live while the scene animates
+out vec4 o;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 prev = texelFetch(uPrev, p, 0);
+  float n = uReset ? 0.0 : prev.a;
+  ivec2 cell = p / uDiv;
+  if (p - cell * uDiv == uOffset) {
+    vec3 s = texelFetch(uSample, cell, 0).rgb;
+    float w = max(1.0 / (n + 1.0), uMinBlend);
+    o = vec4(n == 0.0 ? s : mix(prev.rgb, s, w), n + 1.0);
+  } else if (n == 0.0) {
+    vec2 q = vec2(p - uOffset) / float(uDiv);
+    ivec2 i = ivec2(floor(q));
+    vec2 f = q - vec2(i);
+    ivec2 mx = uSampleSize - 1;
+    vec3 a = texelFetch(uSample, clamp(i, ivec2(0), mx), 0).rgb;
+    vec3 b = texelFetch(uSample, clamp(i + ivec2(1, 0), ivec2(0), mx), 0).rgb;
+    vec3 c = texelFetch(uSample, clamp(i + ivec2(0, 1), ivec2(0), mx), 0).rgb;
+    vec3 d = texelFetch(uSample, clamp(i + ivec2(1, 1), ivec2(0), mx), 0).rgb;
+    o = vec4(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0);
+  } else {
+    o = prev;
+  }
 }`;
 
 // ---------------------------------------------------------------------------

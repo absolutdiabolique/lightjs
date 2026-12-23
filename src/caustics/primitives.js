@@ -19,6 +19,32 @@ function rotationRows([rx = 0, ry = 0, rz = 0] = []) {
 
 const len = (v) => Math.hypot(...v);
 
+/** World-space AABB [minx, miny, minz, maxx, maxy, maxz] of a local box [lo, hi] placed at center with rotation rows (R^T). */
+function worldBox(center, rows, lo, hi) {
+  const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let c = 0; c < 8; c++) {
+    const l = [c & 1 ? hi[0] : lo[0], c & 2 ? hi[1] : lo[1], c & 4 ? hi[2] : lo[2]];
+    for (let i = 0; i < 3; i++) {
+      const w = center[i] + rows[0][i] * l[0] + rows[1][i] * l[1] + rows[2][i] * l[2];
+      box[i] = Math.min(box[i], w);
+      box[i + 3] = Math.max(box[i + 3], w);
+    }
+  }
+  return box;
+}
+
+/** AABB of a set of points padded by r. */
+function pointsBox(points, r) {
+  const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (const p of points) {
+    for (let i = 0; i < 3; i++) {
+      box[i] = Math.min(box[i], p[i] - r);
+      box[i + 3] = Math.max(box[i + 3], p[i] + r);
+    }
+  }
+  return box;
+}
+
 class Primitive {
   constructor(rotation) {
     this.rotation = rotation ?? [0, 0, 0];
@@ -32,7 +58,7 @@ export class Sphere extends Primitive {
   }
   encode() {
     return { type: 0, A: [...this.center, this.radius], B: [0, 0, 0, 0], C: [0, 0, 0, 0],
-      rot: rotationRows(), bound: [...this.center, this.radius] };
+      rot: rotationRows(), bound: [...this.center, this.radius], box: pointsBox([this.center], this.radius) };
   }
 }
 
@@ -44,8 +70,9 @@ export class RoundBox extends Primitive {
   }
   encode() {
     const h = this.size.map((v) => v / 2);
+    const rot = rotationRows(this.rotation);
     return { type: 1, A: [...this.center, 0], B: [...h, this.round], C: [0, 0, 0, 0],
-      rot: rotationRows(this.rotation), bound: [...this.center, len(h)] };
+      rot, bound: [...this.center, len(h)], box: worldBox(this.center, rot, h.map((v) => -v), h) };
   }
 }
 
@@ -63,8 +90,11 @@ export class Drop extends Primitive {
     const b = this.tip.map((v, i) => v - this.top[i]);
     const mid = this.top.map((v, i) => v + b[i] / 2);
     const R = len(b) / 2 + Math.max(this.r1, this.r2) + len(this.bend) + Math.abs(this.wobble) + 0.05;
+    // the bent centreline is a quadratic Bezier: its control polygon bounds it
+    const ctrl = mid.map((v, i) => v + 2 * this.bend[i]);
+    const pad = 1.1 * Math.max(this.r1, this.r2) + 2.4 * Math.abs(this.wobble) + 0.05;
     return { type: 2, A: [...this.top, this.r1], B: [...b, this.r2], C: [...this.bend, this.wobble],
-      rot: rotationRows(), bound: [...mid, R] };
+      rot: rotationRows(), bound: [...mid, R], box: pointsBox([this.top, this.tip, ctrl], pad) };
   }
 }
 
@@ -75,8 +105,11 @@ export class Prism extends Primitive {
     Object.assign(this, { center, size, length, round });
   }
   encode() {
+    const rot = rotationRows(this.rotation);
+    const s = this.size, r = this.round;
     return { type: 3, A: [...this.center, 0], B: [this.size, this.length / 2, 0, this.round], C: [0, 0, 0, 0],
-      rot: rotationRows(this.rotation), bound: [...this.center, Math.hypot(this.size, this.length / 2)] };
+      rot, bound: [...this.center, Math.hypot(this.size, this.length / 2)],
+      box: worldBox(this.center, rot, [-0.87 * s - r, -0.5 * s - r, -this.length / 2 - r], [0.87 * s + r, s + r, this.length / 2 + r]) };
   }
 }
 
@@ -87,8 +120,10 @@ export class Torus extends Primitive {
     Object.assign(this, { center, radius, tube });
   }
   encode() {
+    const rot = rotationRows(this.rotation);
+    const R = this.radius + this.tube;
     return { type: 4, A: [...this.center, 0], B: [this.radius, this.tube, 0, 0], C: [0, 0, 0, 0],
-      rot: rotationRows(this.rotation), bound: [...this.center, this.radius + this.tube] };
+      rot, bound: [...this.center, R], box: worldBox(this.center, rot, [-R, -this.tube, -R], [R, this.tube, R]) };
   }
 }
 
@@ -100,8 +135,11 @@ export class RippleSlab extends Primitive {
   }
   encode() {
     const [w, t, d] = this.size;
+    const rot = rotationRows(this.rotation);
+    const a = Math.abs(this.amplitude) * 2.4;
     return { type: 5, A: [...this.center, 0], B: [w / 2, t, d / 2, this.round],
-      C: [this.amplitude, this.frequency, this.phase, 0], rot: rotationRows(this.rotation),
-      bound: [...this.center, Math.hypot(w / 2, d / 2, t) + this.amplitude * 2] };
+      C: [this.amplitude, this.frequency, this.phase, 0], rot,
+      bound: [...this.center, Math.hypot(w / 2, d / 2, t) + this.amplitude * 2],
+      box: worldBox(this.center, rot, [-w / 2, -t / 2 - a, -d / 2], [w / 2, t / 2 + a, d / 2]) };
   }
 }

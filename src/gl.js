@@ -70,18 +70,20 @@ export class Program {
       case gl.FLOAT_VEC2: gl.uniform2fv(u.loc, v); break;
       case gl.FLOAT_VEC3: gl.uniform3fv(u.loc, v); break;
       case gl.FLOAT_VEC4: gl.uniform4fv(u.loc, v); break;
+      case gl.INT_VEC2: gl.uniform2iv(u.loc, v); break;
       case gl.INT:
       case gl.BOOL:
-      case gl.SAMPLER_2D: u.size > 1 ? gl.uniform1iv(u.loc, v) : gl.uniform1i(u.loc, v); break;
+      case gl.SAMPLER_2D:
+      case gl.SAMPLER_3D: u.size > 1 ? gl.uniform1iv(u.loc, v) : gl.uniform1i(u.loc, Number(v)); break;
       default: throw new Error('lightjs: unsupported uniform type for ' + name);
     }
     return this;
   }
 
-  texture(name, tex, unit) {
+  texture(name, tex, unit, target = this.gl.TEXTURE_2D) {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0 + unit);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.bindTexture(target, tex);
     return this.set(name, unit);
   }
 }
@@ -118,13 +120,4 @@ export function createFramebuffer(gl, textures) {
   }
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   return fb;
-}
-
-export function clearTexture(gl, tex) {
-  const fb = createFramebuffer(gl, [tex]);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-  gl.clearColor(0, 0, 0, 0);
-  gl.clear(gl.COLOR_BUFFER_BIT);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.deleteFramebuffer(fb);
 }

@@ -1,17 +1,30 @@
 {
   "name": "lightjs",
   "version": "0.1.0",
-  "description": "Fast, physically based 2D wave-optics simulation on the GPU (WebGL2): diffraction, refraction, dispersion and interference in real time.",
+  "description": "Fast, physically based 3D spectral caustics on the GPU (WebGL2): dispersive glass, rainbow caustics and refraction in real time.",
   "type": "module",
   "main": "src/index.js",
   "exports": {
     ".": "./src/index.js"
   },
-  "files": ["src"],
+  "files": [
+    "src"
+  ],
   "scripts": {
     "demo": "python3 -m http.server 8173",
     "test": "node --test test/"
   },
-  "keywords": ["optics", "light", "diffraction", "wave", "fdtd", "webgl", "simulation", "physics"],
+  "keywords": [
+    "optics",
+    "light",
+    "caustics",
+    "dispersion",
+    "refraction",
+    "path-tracing",
+    "photon-mapping",
+    "webgl",
+    "spectral",
+    "rendering"
+  ],
   "license": "MIT"
 }

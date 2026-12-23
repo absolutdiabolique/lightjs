@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BK7, FusedSilica, SF11, Water, Diamond } from '../src/materials.js';
-import { spectralWeights, visibleSpectrum } from '../src/color.js';
+import { cieXYZ, xyzToLinearSRGB } from '../src/color.js';
 
 const close = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
 
@@ -23,12 +23,19 @@ test('normal dispersion: blue is slower than red', () => {
   for (const m of [BK7, FusedSilica, SF11, Water, Diamond]) assert.ok(m.index(450) > m.index(650), m.name);
 });
 
-test('white balance: equal channel intensities map to neutral white', () => {
-  for (const n of [4, 8, 12]) {
-    const w = spectralWeights(visibleSpectrum(n));
-    const sum = (a) => a.reduce((s, v) => s + v, 0);
-    close(sum(w.r), 1, 1e-6, `red, ${n} λ`);
-    close(sum(w.g), 1, 1e-6, `green, ${n} λ`);
-    close(sum(w.b), 1, 1e-6, `blue, ${n} λ`);
+test('colour matching: luminance peaks near 555 nm, equal-energy white is neutral', () => {
+  let peak = 0, peakNm = 0;
+  const xyz = [0, 0, 0];
+  for (let nm = 380; nm <= 780; nm += 1) {
+    const c = cieXYZ(nm);
+    if (c[1] > peak) { peak = c[1]; peakNm = nm; }
+    for (let k = 0; k < 3; k++) xyz[k] += c[k];
   }
+  close(peakNm, 556, 4, 'peak of y-bar');
+  // equal-energy white (CIE E) has x = y = 1/3
+  const sum = xyz[0] + xyz[1] + xyz[2];
+  close(xyz[0] / sum, 1 / 3, 0.01, 'x chromaticity');
+  close(xyz[1] / sum, 1 / 3, 0.01, 'y chromaticity');
+  const rgb = xyzToLinearSRGB(xyz.map((v) => v / xyz[1]));
+  for (const v of rgb) close(v, 1, 0.25, 'linear sRGB of E white');
 });
