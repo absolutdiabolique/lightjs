@@ -1,6 +1,8 @@
 // GLSL for the 3D spectral caustics renderer.
+import { gemGLSL } from './primitives.js';
 
-export const MAX_PRIMS = 12;
+export const MAX_PRIMS = 16;
+export const MAX_GLASSES = 4;
 
 // ---------------------------------------------------------------------------
 // Shared: scene signed distance field, normals, marching, Fresnel, spectrum.
@@ -17,8 +19,13 @@ uniform vec4 uPR2[MAX_PRIMS];
 uniform vec4 uPBound[MAX_PRIMS];
 uniform vec4 uPBoxC[MAX_PRIMS];   // tight world AABB: centre
 uniform vec4 uPBoxE[MAX_PRIMS];   // half extents (padded for smoothing)
+uniform vec4 uPM[MAX_PRIMS];      // look: absorption at red, green, blue (1/unit); w = glass slot
 uniform float uSmooth;
-uniform float uNTable[32];      // refractive index, 380..720 nm
+uniform vec4 uNTable[${8 * MAX_GLASSES}];     // refractive index, 380..720 nm: 32 entries per glass slot, packed by 4
+
+// Which primitive is nearest, baked beside the distance field (a primitive's index
+// per voxel): the tracers look up the glass they enter here.
+uniform highp usampler3D uMatTex;
 
 // Baked copy of sdScene in a 3D texture: marching takes big steps with one
 // texture fetch, and only switches to the exact field within uSdfBand of a
@@ -148,6 +155,80 @@ float sdFruit(vec3 q, float R, vec4 B) {
   return smin(d, stem, 0.04 * R) * 0.7;
 }
 
+${gemGLSL()}
+
+// Cut gem with girdle radius R: B.x = 0 round brilliant, 1 emerald cut. Space is
+// folded by the gem's symmetry, so only one wedge's facet planes are evaluated:
+// the eighth-turn sectors (mirrored) of the brilliant, the quadrant of the emerald.
+// A convex polytope's distance is the largest of its planes' (exact inside, a
+// lower bound outside), so facets stay perfectly flat and edges sharp.
+float sdGem(vec3 q, float R, vec4 B) {
+  q /= R;
+  float d;
+  if (B.x < 0.5) {
+    float r = length(q.xz);
+    float a = abs(mod(atan(q.z, q.x) + 0.39269908, 0.78539816) - 0.39269908);
+    vec3 p = vec3(r * cos(a), q.y, r * sin(a));
+    d = max(r - 1.0, p.y - GEM_B_TABLE);
+    for (int k = 0; k < 5; k++) d = max(d, dot(p, GEM_B[k].xyz) - GEM_B[k].w);
+  } else {
+    vec3 p = vec3(abs(q.x), q.y, abs(q.z));
+    d = p.y - GEM_E_TABLE;
+    for (int k = 0; k < GEM_E.length(); k++) d = max(d, dot(p, GEM_E[k].xyz) - GEM_E[k].w);
+  }
+  return d * R;
+}
+
+// Baluster vase profile (radius / belly scale) at height fraction t; matches vaseProfile in JS.
+float vaseProfile(float t) {
+  float u = (t - 0.36) / 0.26;
+  return 0.42 + 0.5 * exp(-u * u) + 0.12 * smoothstep(0.82, 1.0, t);
+}
+
+// Fluted vase, foot at q.y = 0: A.w = height, B = (radius, ribs, rib depth, twist
+// turns), C = (wall, base thickness, distance scale). Ribs on the outside only.
+float sdVase(vec3 q, float H, vec4 B, vec4 C) {
+  float r = length(q.xz);
+  float t = clamp(q.y / H, 0.0, 1.0);
+  float R0 = B.x * vaseProfile(t);
+  float ang = atan(q.z, q.x);
+  float R = R0 * (1.0 + B.z * cos(B.y * ang + 6.2831853 * B.w * t));
+  float outer = max(r - R, max(-q.y, q.y - H));
+  // the cavity is open at the top: it runs on past the lip
+  float cavity = max(r - (R0 - C.x), C.y - q.y);
+  return max(outer, -cavity) * C.z;
+}
+
+float hash11(float x) { return fract(sin(x * 12.9898) * 43758.5453); }
+
+// Quartz cluster: A.w = the tallest point's length, B = (count, seed, spread
+// (radians)). Each point is a hexagonal column with a six-faced tip whose faces
+// lean 38.2° off its axis, as quartz's do; they grow from just below the floor.
+float sdCrystals(vec3 q, float S, vec4 B) {
+  float d = 1e5;
+  for (int k = 0; k < 9; k++) {
+    if (float(k) >= B.x) break;
+    float fk = float(k), h1 = hash11(B.y * 7.31 + fk * 1.37), h2 = hash11(B.y * 3.17 + fk * 2.91), h3 = hash11(B.y * 5.71 + fk * 0.73);
+    float tilt = k == 0 ? 0.12 * B.z * h1 : B.z * (0.35 + 0.65 * h1);
+    float az = fk * 2.39996 + h2 * 0.9;
+    float len = S * (k == 0 ? 1.0 : 0.42 + 0.5 * h3);
+    float rad = S * (k == 0 ? 0.17 : 0.09 + 0.07 * h3);
+    vec3 u = vec3(sin(tilt) * cos(az), cos(tilt), sin(tilt) * sin(az));
+    vec3 o = vec3(cos(az), 0.0, sin(az)) * (k == 0 ? 0.0 : S * 0.12 * (0.5 + h2)) - vec3(0.0, 0.15 * S, 0.0);
+    vec3 v = q - o;
+    float h = dot(v, u);
+    vec3 w = v - h * u;
+    vec3 e1 = normalize(vec3(u.y, -u.x, 0.0)), e2 = cross(u, e1);
+    float sp = h2 * 6.2831853;
+    vec2 xy = vec2(dot(w, e1), dot(w, e2));
+    xy = abs(vec2(cos(sp) * xy.x - sin(sp) * xy.y, sin(sp) * xy.x + cos(sp) * xy.y));
+    float apo = max(xy.y, 0.8660254 * xy.x + 0.5 * xy.y);   // hexagon's apothem distance
+    float c = max(max(apo - rad, -h), 0.7859 * (apo - rad) + 0.6184 * (h - len));
+    d = smin(d, c, 0.02 * S);
+  }
+  return d;
+}
+
 float primSDF(int i, vec3 p) {
   vec4 A = uPA[i], B = uPB[i], C = uPC[i];
   int type = int(uPR0[i].w + 0.5);
@@ -180,6 +261,12 @@ float primSDF(int i, vec3 p) {
     return sdGoblet(q, A.w, B, C);
   } else if (type == 8) {
     return sdFruit(q, A.w, B);
+  } else if (type == 9) {
+    return sdGem(q, A.w, B);
+  } else if (type == 10) {
+    return sdVase(q, A.w, B, C);
+  } else if (type == 11) {
+    return sdCrystals(q, A.w, B);
   } else {
     float f = C.y, ph = C.z;
     vec2 w = q.xz;
@@ -316,10 +403,28 @@ float fresnel(float cosi, float etai, float etat) {
   return 0.5 * (rs * rs + rp * rp);
 }
 
-float iorAt(float nm) {
+float nTable(int k) { return uNTable[k >> 2][k & 3]; }
+float iorAt(int slot, float nm) {
   float x = clamp((nm - 380.0) / 340.0, 0.0, 1.0) * 31.0;
   int i = min(int(floor(x)), 30);
-  return mix(uNTable[i], uNTable[i + 1], x - float(i));
+  int k = i + 32 * slot;
+  return mix(nTable(k), nTable(k + 1), x - float(i));
+}
+
+// The primitive nearest to p (index into uPA...), from the baked voxel nearest to it.
+int matAt(vec3 p) {
+  vec3 c = clamp(p, uSdfMin, uSdfMax);
+  ivec3 n = textureSize(uMatTex, 0);
+  ivec3 i = clamp(ivec3((c - uSdfMin) * uSdfScale * vec3(n) + 0.5), ivec3(0), n - 1);
+  return min(int(texelFetch(uMatTex, i, 0).r), MAX_PRIMS - 1);
+}
+
+// Extra absorption of a tinted glass at a wavelength: its red, green and blue
+// coefficients spread over the spectrum by smooth bands (blue below ~495 nm,
+// red above ~590 nm, green between).
+float tintAbsorb(vec3 s, float nm) {
+  float b = 1.0 - smoothstep(455.0, 530.0, nm), r = smoothstep(560.0, 625.0, nm);
+  return s.b * b + s.r * r + s.g * (1.0 - b - r);
 }
 
 float lobe(float x, float mu, float s1, float s2) {
@@ -354,8 +459,9 @@ uniform vec2 uJitter;
 uniform vec4 uRegion;      // min x, min z, size x, size z
 uniform vec3 uLightDir;    // direction light travels (y < 0)
 uniform float uTop;
-uniform float uIor;
-uniform float uAbsorbL;    // absorption coefficient of the glass at this pass's wavelength
+uniform float uIorS[${MAX_GLASSES}];  // index of each glass slot at this pass's wavelength
+uniform float uAbsorbL;    // absorption coefficient of clear glass at this pass's wavelength
+uniform float uLambda;     // this pass's wavelength, nm
 out vec4 oHit;             // landed x, landed z, energy, path code
 
 void main() {
@@ -370,14 +476,19 @@ void main() {
   Tracer tr = tracerStart(ro, rd);
   int status = TR_LOST;
   int events = 0;
-  for (int it = 0; it < 320; it++) {
+  float uIor = uIorS[0], absorb = uAbsorbL;
+  for (int it = 0; it < 480; it++) {
     int ev = tracerStep(tr);
     if (ev == TR_CONTINUE) continue;
     if (ev != TR_HIT) { status = ev; break; }
     vec3 n = tr.n, p = tr.p;
-    if (tr.inside) energy *= exp(-uAbsorbL * tr.t);   // Beer-Lambert along the segment just travelled
+    if (tr.inside) energy *= exp(-absorb * tr.t);     // Beer-Lambert along the segment just travelled
     if (!tr.inside) {
       if (code > 2.5) break;                  // at most three glass entries
+      // the glass entered here: its index and tint
+      vec4 m = uPM[matAt(p)];
+      uIor = uIorS[int(m.w)];
+      absorb = uAbsorbL + tintAbsorb(m.xyz, uLambda);
       energy *= 1.0 - fresnel(dot(tr.rd, n), 1.0, uIor);
       tr.rd = refract(tr.rd, n, 1.0 / uIor);
       tr.ro = p - n * 2e-3;
@@ -396,7 +507,7 @@ void main() {
       }
     }
     tr.begin = true;
-    if (++events >= 40) break;
+    if (++events >= 48) break;
   }
 
   vec2 hit = fp;
@@ -471,10 +582,19 @@ ${sceneGLSL}
 uniform vec3 uBakeMin;
 uniform vec3 uBakeStep;
 uniform float uSlice;
-out vec4 o;
+layout(location = 0) out vec4 o;
+layout(location = 1) out uvec4 oMat;
 void main() {
   vec3 p = uBakeMin + vec3(gl_FragCoord.xy - 0.5, uSlice) * uBakeStep;
+  float best = 1e9;
+  uint idx = 0u;
+  for (int i = 0; i < MAX_PRIMS; i++) {
+    if (i >= uPrimCount) break;
+    float d = primSDF(i, p);
+    if (d < best) { best = d; idx = uint(i); }
+  }
   o = vec4(sdScene(p), 0.0, 0.0, 1.0);
+  oMat = uvec4(idx, 0u, 0u, 1u);
 }`;
 
 // Running average of a per-frame texture into an accumulation buffer.
@@ -553,9 +673,11 @@ uniform float uFloorRough;   // its GGX roughness
 uniform float uAmbient;      // scale of the room light (everything but the key light)
 uniform bool uIndirect;      // trace a second path from the floor (room light, reflections of the glass)
 uniform vec3 uRoomIrr;       // cosine-weighted mean of the room's radiance over the sky (see envRadiance)
+uniform float uTopLight;     // strength of the overhead diffuser
 uniform float uSunCos;       // cos of the key light's angular radius
 uniform float uSunRadiance;
 uniform float uLamTab[65];   // inverse CDF of the wavelength density (see sampleLambda)
+uniform int uMaxBounces;     // glass surfaces a camera path may meet
 out vec4 oColor;
 
 uint rngState;
@@ -642,7 +764,8 @@ vec3 envRadiance(vec3 rd, bool withSun) {
   float az = atan(rd.x, -rd.z);
   float box1 = smoothstep(0.16, 0.10, abs(az - 0.9)) * smoothstep(-0.05, 0.25, rd.y) * smoothstep(0.95, 0.7, rd.y);
   float box2 = smoothstep(0.10, 0.06, abs(az + 1.3)) * smoothstep(0.0, 0.3, rd.y) * smoothstep(0.9, 0.6, rd.y);
-  return (sun + glow) * uLightColor + uAmbient * (vec3(0.002) + vec3(1.4 * box1 + 0.7 * box2));
+  float top = uTopLight * smoothstep(0.8, 0.9, rd.y);
+  return (sun + glow) * uLightColor + uAmbient * (vec3(0.002) + vec3(1.4 * box1 + 0.7 * box2)) + vec3(top);
 }
 
 // Wavelengths are drawn in proportion to the sum of the R, G and B responses: one-sample
@@ -705,7 +828,7 @@ void main() {
   float uL = fract(dot(vec2(pix), vec2(0.7548776662, 0.5698402910)) + uFrame * 0.6180339887);
   float lpdf;
   float lambda = sampleLambda(uL, lpdf);
-  float ior = iorAt(lambda);
+  float ior = iorAt(0, lambda);    // of the glass the path is in (set on entering)
   float absorb = absorbAt(lambda);
   vec3 cw = spectrumRGB(lambda) / (uCWNorm * (310.0 * lpdf));
 
@@ -723,7 +846,7 @@ void main() {
   vec3 col = vec3(0.0);
   Tracer tr = tracerStart(ro, rd);
   int bounces = 0;
-  int maxBounces = 12;
+  int maxBounces = uMaxBounces;
   bool floorHit = false;     // the path has bounced off the floor once (the key light is then
                              // already counted: in the caustic map and the coat highlight)
   bool diffuse = false;      // ...diffusely: the room is then integrated in advance (uRoomIrr), and
@@ -732,7 +855,8 @@ void main() {
   // every wavelength at once (white, the mean of cw), which removes colour noise
   // from the floor and reflections; refracted paths keep their single wavelength.
   bool dispersed = false;
-  for (int it = 0; it < 400; it++) {
+  int maxIter = 34 * uMaxBounces;
+  for (int it = 0; it < maxIter; it++) {
     int ev = tracerStep(tr);
     if (ev == TR_CONTINUE) continue;
     if (ev == TR_LOST) break;
@@ -782,7 +906,12 @@ void main() {
     }
     vec3 n = tr.n, p = tr.p;
     if (!tr.inside) {
-      float F = fresnel(dot(tr.rd, n), 1.0, dispersed ? ior : uNTable[15]);
+      // the glass met here: its index and tint
+      vec4 m = uPM[matAt(p)];
+      int slot = int(m.w);
+      ior = iorAt(slot, lambda);
+      absorb = absorbAt(lambda) + tintAbsorb(m.xyz, lambda);
+      float F = fresnel(dot(tr.rd, n), 1.0, dispersed ? ior : nTable(15 + 32 * slot));
       if (rnd() < F) { tr.rd = reflect(tr.rd, n); tr.ro = p + n * 2e-3; }
       else { tr.rd = refract(tr.rd, n, 1.0 / ior); tr.ro = p - n * 2e-3; tr.inside = true; dispersed = true; }
     } else {

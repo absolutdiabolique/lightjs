@@ -36,12 +36,19 @@ import { Program, createTexture, createFramebuffer } from '../gl.js';
 
 const sdfGLSL = /* glsl */ `
 uniform highp sampler3D uSdfTex;
+uniform highp usampler3D uMatTex;   // nearest primitive per voxel
 uniform vec3 uSdfMin, uSdfMax, uSdfScale, uSdfOffset;
 float sdCoarse(vec3 p) {
   vec3 c = clamp(p, uSdfMin, uSdfMax);
   float d = texture(uSdfTex, (c - uSdfMin) * uSdfScale + uSdfOffset).r;
   float o = length(p - c);
   return o > 0.0 ? max(o, d - o) : d;
+}
+int matAt(vec3 p) {
+  vec3 c = clamp(p, uSdfMin, uSdfMax);
+  ivec3 n = textureSize(uMatTex, 0);
+  ivec3 i = clamp(ivec3((c - uSdfMin) * uSdfScale * vec3(n) + 0.5), ivec3(0), n - 1);
+  return min(int(texelFetch(uMatTex, i, 0).r), 15);
 }`;
 
 const fullscreenVS = /* glsl */ `#version 300 es
@@ -172,7 +179,8 @@ uniform float uDx;         // grid spacing, scene units
 uniform int uMode;
 uniform vec3 uDir, uE1, uE2;   // the light and the plane's axes
 uniform float uW;          // depth (along the light) of the plane being written
-uniform vec2 uAbsorb;      // amplitude kept by light crossing the whole layer in glass
+uniform vec2 uAbsorb;      // amplitude kept by light crossing the whole layer in clear glass
+uniform vec2 uMatAbs[16];  // each primitive's tint: extra absorption coefficient at the two wavelengths
 uniform vec2 uDPhi;        // extra phase the bare light gains crossing the whole layer in glass
 uniform float uOccW;       // width of the glass edge ramp
 uniform float uEdge;       // width of the absorbing border, texels
@@ -268,7 +276,9 @@ void main() {
     g = vec4(cmul(g.xy, vec2(cos(pg.x), sin(pg.x))), cmul(g.zw, vec2(cos(pg.y), sin(pg.y))));
     v = mix(v, g, w);
   }
-  v *= (pow(uAbsorb, vec2(f)) * pow(tEnter, vec2(enter)) * pow(tLeave, vec2(leave))).xxyy;
+  // tinted glass: the primitive's own absorption over the glass part of the layer
+  vec2 tint = f > 0.0 ? exp(-0.5 * uMatAbs[matAt(p)] * uDist * f) : vec2(1.0);
+  v *= (pow(uAbsorb, vec2(f)) * pow(tEnter, vec2(enter)) * pow(tLeave, vec2(leave)) * tint).xxyy;
   // absorbing border: scattered light that reaches the edge leaves instead of wrapping around
   vec2 d = min(vec2(j), vec2(uN - 1) - vec2(j));
   float edge = smoothstep(0.0, uEdge, min(d.x, d.y));
@@ -444,7 +454,8 @@ export class WaveOptics {
    * the floor's caustic map in `out` (a framebuffer of outSize).
    *   p = { dir, plane: [u0, v0, su, sv], wStart, layers (glass layer thicknesses),
    *         free (depths of the free-space planes after them), floor: [x0, z0, sx, sz],
-   *         lambda: [l1, l2] scene units, n: [n1, n2], absorb: [a1, a2], w1, w2, out, outSize,
+   *         lambda: [l1, l2] scene units, n: [n1, n2], absorb: [a1, a2], matAbs (16 x [t1, t2]: each
+ *         primitive's tint at the two wavelengths), w1, w2, out, outSize,
    *         sdf: () => the current distance texture and its uniforms (re-baked while animated) }
    */
   *propagate(p) {
@@ -521,11 +532,12 @@ export class WaveOptics {
         I.texture('uSrcG', g, 1);
         // bound on every pass: a sampler3D left on unit 0 would clash with uSrcA's 2D texture
         I.texture('uSdfTex', p.sdf().tex, 3, gl.TEXTURE_3D);
+        I.texture('uMatTex', p.sdf().matTex, 5, gl.TEXTURE_3D);
         I.texture('uPrev', this.tex[6 + ki], 2);
         if (s === last) {
           { const sd = p.sdf(); for (const k of ['uSdfMin', 'uSdfMax', 'uSdfScale', 'uSdfOffset']) I.set(k, sd[k]); }
           I.set('uDir', p.dir); I.set('uE1', e1); I.set('uE2', e2); I.set('uW', ws[i]);
-          I.set('uAbsorb', absorb); I.set('uIor', p.n); I.set('uDx', dx); I.set('uOccW', occW); I.set('uEdge', Math.max(4, N / 24));
+          I.set('uAbsorb', absorb); I.set('uMatAbs', p.matAbs ?? new Float32Array(32)); I.set('uIor', p.n); I.set('uDx', dx); I.set('uOccW', occW); I.set('uEdge', Math.max(4, N / 24));
           I.set('uDPhi', k0.map((k, c) => k * (p.n[c] - 1) * dist));
           target(this.merge[si][1 - ki]); src = this.tex[si]; si = 1 - si; ki = 1 - ki;
         } else {
@@ -553,6 +565,7 @@ export class WaveOptics {
         I.texture('uSrcA', a, 0);
         I.texture('uSrcG', a, 1);
         I.texture('uSdfTex', p.sdf().tex, 3, gl.TEXTURE_3D);
+        I.texture('uMatTex', p.sdf().matTex, 5, gl.TEXTURE_3D);
         target(this.single[si]); a = src = this.tex[si]; si = 1 - si;
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         yield;

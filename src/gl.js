@@ -75,7 +75,8 @@ export class Program {
       case gl.INT:
       case gl.BOOL:
       case gl.SAMPLER_2D:
-      case gl.SAMPLER_3D: u.size > 1 ? gl.uniform1iv(u.loc, v) : gl.uniform1i(u.loc, Number(v)); break;
+      case gl.SAMPLER_3D:
+      case gl.UNSIGNED_INT_SAMPLER_3D: u.size > 1 ? gl.uniform1iv(u.loc, v) : gl.uniform1i(u.loc, Number(v)); break;
       default: throw new Error('lightjs: unsupported uniform type for ' + name);
     }
     return this;

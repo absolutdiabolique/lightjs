@@ -1,4 +1,4 @@
-import { CausticRenderer, Drop, Sphere, RoundBox, Prism, Torus, RippleSlab, CutGlass, Goblet, GlassFruit, Glasses } from '../src/index.js';
+import { CausticRenderer, Drop, Sphere, RoundBox, Prism, Torus, RippleSlab, CutGlass, Goblet, GlassFruit, Gem, Vase, Crystals, Glasses, Diamond, SF11 } from '../src/index.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -10,7 +10,61 @@ try {
   throw e;
 }
 
+// colours of coloured glass and stones: the colour white light takes crossing one unit
+const COBALT = [0.16, 0.32, 1.0], AMBER = [1.0, 0.62, 0.16], CRANBERRY = [1.0, 0.16, 0.34], URANIUM = [0.62, 1.0, 0.22];
+const RUBY = [1.0, 0.1, 0.2], SAPPHIRE = [0.18, 0.36, 1.0], EMERALD = [0.2, 0.9, 0.42], AMETHYST = [0.78, 0.36, 1.0];
+const CITRINE = [1.0, 0.8, 0.22], AQUA = [0.52, 0.92, 1.0], ROSE = [1.0, 0.55, 0.72];
+
 const presets = {
+  gallery: {
+    // sixteen pieces, most of them coloured: a twisted cobalt vase, a cranberry wine glass, a quartz
+    // cluster, the cut tumbler, amber and green fruit, marbles, a cube, a ring and cut stones in front
+    prims: () => [
+      new Vase({ center: [-1.85, 0, -1.55], height: 3.3, radius: 0.92, ribs: 16, twist: 0.4, color: COBALT, density: 5 }),
+      new Goblet({ center: [0.15, 0, -1.75], height: 3.1, bowlRadius: 0.8, bowlDepth: 1.0, color: CRANBERRY, density: 6 }),
+      new Crystals({ center: [2.35, 0, -1.6], size: 1.9, count: 8, seed: 3, spread: 40 }),
+      new CutGlass({ center: [1.25, 0, -0.35], height: 1.7, radius: 0.62, flare: 1.1, cells: 18 }),
+      new GlassFruit({ kind: 'pear', center: [-0.75, 0.6, -0.15], size: 0.48, rotation: [0, 40, 5], color: AMBER, density: 1.6 }),
+      new GlassFruit({ kind: 'apple', center: [-2.75, 0.5, 0.1], size: 0.55, rotation: [0, -30, 0], color: URANIUM, density: 1.2 }),
+      new Torus({ center: [0.35, 0.15, 0.55], radius: 0.42, tube: 0.15, color: AMBER, density: 2.5 }),
+      new Sphere({ center: [-1.55, 0.36, 1.0], radius: 0.36, color: COBALT, density: 2.2 }),
+      new Sphere({ center: [2.55, 0.3, 0.55], radius: 0.3, color: CRANBERRY, density: 2.5 }),
+      new Sphere({ center: [-0.4, 0.22, 1.85], radius: 0.22 }),
+      new RoundBox({ center: [-2.25, 0.27, 1.55], size: [0.54, 0.54, 0.54], round: 0.05, rotation: [0, 28, 0] }),
+      new Gem({ center: [0.45, 1.75], size: 0.48, glass: Diamond, spin: 20 }),
+      new Gem({ center: [1.55, 1.35], size: 0.42, cut: 'emerald', rotation: [36, -25, 0], color: EMERALD, density: 2.5 }),
+      new Gem({ center: [-0.85, 2.3], size: 0.3, glass: SF11, spin: -35, color: RUBY, density: 3.5 }),
+      new Gem({ center: [2.35, 2.05], size: 0.32, glass: SF11, spin: 70, color: SAPPHIRE, density: 3 }),
+      new Gem({ center: [-0.05, 2.75], size: 0.22, glass: Diamond, spin: 5 }),
+    ],
+    camera: { target: [0.05, 0.8, 0.35], yaw: 2, pitch: 20, distance: 10.2, fov: 40 },
+    light: [38, -22], dispersion: 2, spot: [0, 0.5, 6.5], aperture: 0.04, region: [-6.5, -5.5, 13, 12],
+    smooth: 0, intensity: 2.2, gloss: 0.6, topLight: 0.3,
+  },
+  jewels: {
+    // cut stones on black lacquer: diamonds (real dispersion), corundum (ruby, sapphire), beryl, quartz
+    prims: () => [
+      new Crystals({ center: [-0.2, 0, -2.1], size: 1.7, count: 9, seed: 11, spread: 46, color: AMETHYST, density: 0.9 }),
+      new Gem({ center: [0.0, 0.25], size: 0.72, glass: Diamond, spin: 8 }),
+      new Gem({ center: [-1.65, -0.35], size: 0.55, cut: 'emerald', rotation: [34, 25, 0], color: EMERALD, density: 2.2 }),
+      new Gem({ center: [1.6, -0.45], size: 0.52, glass: SF11, spin: -40, color: RUBY, density: 3 }),
+      new Gem({ center: [1.05, 1.25], size: 0.44, cut: 'emerald', glass: SF11, rotation: [36, -40, 0], color: SAPPHIRE, density: 2.6 }),
+      new Gem({ center: [-1.0, 1.25], size: 0.42, spin: 60, color: CITRINE, density: 2 }),
+      new Gem({ center: [-2.45, 0.95], size: 0.36, spin: -15, color: AMETHYST, density: 2.2 }),
+      new Gem({ center: [2.55, 0.65], size: 0.36, cut: 'emerald', rotation: [35, 70, 0], color: AQUA, density: 1.5 }),
+      new Gem({ center: [0.15, 1.95], size: 0.3, spin: 30, color: ROSE, density: 2 }),
+      new Gem({ center: [-0.45, 2.5], size: 0.2, glass: Diamond, spin: -20 }),
+      new Gem({ center: [0.75, 2.45], size: 0.18, glass: Diamond, spin: 45 }),
+      new Gem({ center: [1.85, 2.05], size: 0.22, glass: Diamond, spin: 12 }),
+      new Gem({ center: [-1.75, 2.15], size: 0.21, glass: Diamond, spin: 75 }),
+      new Gem({ center: [2.95, 1.75], size: 0.17, glass: Diamond, spin: -60 }),
+      new Gem({ center: [-2.9, 1.95], size: 0.18, glass: Diamond, spin: 33 }),
+      new Gem({ center: [0.05, -1.05], size: 0.26, glass: Diamond, spin: -8 }),
+    ],
+    camera: { target: [0, 0.35, 0.55], yaw: 0, pitch: 27, distance: 7.6, fov: 38 },
+    light: [44, -18], dispersion: 1, spot: [0, 0.3, 5], aperture: 0.03, region: [-4.5, -4, 9, 8.5],
+    smooth: 0, floorTone: 0.05, intensity: 2.6, gloss: 0.85, ambient: 1.5, topLight: 0.9,
+  },
   drops: {
     prims: () => [
       new Drop({ top: [-2.0, 6.0, -2.4], tip: [-1.1, 0.35, 0.2], r1: 1.0, r2: 0.12, bend: [0.6, -0.2, 0.4], wobble: 0.07 }),
@@ -89,6 +143,10 @@ function loadPreset(name) {
   r.lightIntensity = p.intensity ?? 1.6;
   r.lightColor = p.color ?? [1, 0.93, 0.85];
   r.region = p.region ?? [-8, -6, 16, 16];
+  r.smooth = p.smooth ?? 0.15;
+  r.ambient = p.ambient ?? 1;
+  r.topLight = p.topLight ?? 0;
+  $('gloss').value = p.gloss ?? 0.5;
   r.reset();
   $('elev').value = p.light[0];
   $('azim').value = p.light[1];
@@ -115,6 +173,7 @@ function apply() {
   r.grain = Number($('grain').value);
   r.renderScale = Number($('quality').value);
   r.targetFps = Number($('budget').value);
+  if (r.detail !== $('detail').value) r.detail = $('detail').value;
   r.transport = $('engine').value;
   r.waveScale = Number($('wave').value);
   $('waveField').hidden = r.transport !== 'waves';
@@ -185,5 +244,5 @@ r.onFrame = () => {
 };
 
 window.caustics = r;
-loadPreset('drops');
+loadPreset($('scene').value);
 r.start();

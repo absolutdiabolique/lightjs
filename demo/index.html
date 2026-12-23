@@ -48,6 +48,8 @@
   <div class="field">
     <label for="scene">Preset</label>
     <select id="scene">
+      <option value="gallery" selected>Coloured glass gallery (16 pieces)</option>
+      <option value="jewels">Jewels: diamonds and cut stones</option>
       <option value="drops">Glass drops</option>
       <option value="orbs">Glass orbs</option>
       <option value="prism">Prism</option>
@@ -119,12 +121,20 @@
     <input id="grain" type="range" min="0" max="0.15" step="0.005" value="0.045">
   </div>
   <div class="field">
+    <label for="detail">Detail</label>
+    <select id="detail">
+      <option value="ultra" selected>Ultra</option>
+      <option value="high">High</option>
+      <option value="standard">Standard (fastest)</option>
+    </select>
+  </div>
+  <div class="field">
     <label for="budget">Frame budget</label>
     <select id="budget">
-      <option value="100" selected>100 fps</option>
+      <option value="60" selected>60 fps (more detail per frame)</option>
+      <option value="100">100 fps</option>
       <option value="120">120 fps</option>
       <option value="144">144 fps</option>
-      <option value="60">60 fps</option>
       <option value="0">Off: full frame every frame</option>
     </select>
   </div>

@@ -4,11 +4,19 @@ Real-time spectral caustics in the browser, on the GPU (WebGL2, no build step, n
 
 ## ▶ Live demo
 
-[![Glass drops casting rainbow caustics](assets/caustics.jpg)](https://absolutdiabolique.github.io/lightjs/demo/)
+[![A coloured glass still life: a twisted cobalt vase, a cranberry wine glass, a quartz cluster, glass fruit, a diamond and cut stones, casting coloured caustics](assets/gallery.jpg)](https://absolutdiabolique.github.io/lightjs/demo/)
+
+[![Diamonds and cut stones on a dark floor: a round brilliant, emerald cuts, a ruby, a sapphire and an amethyst cluster](assets/jewels.jpg)](https://absolutdiabolique.github.io/lightjs/demo/)
 
 **[Open the 3D spectral caustics demo →](https://absolutdiabolique.github.io/lightjs/demo/)**
 
-Glass drops, orbs, a prism, rippled glass (pool light), a glass ring, a diamond-cut tumbler and a ten-piece glass still life (a wine glass, the tumbler, glass fruit, a prism, a ring, marbles and a cube), path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
+Scenes:
+
+- **Coloured glass gallery** (the default): sixteen pieces, among them a twisted cobalt vase, a cranberry wine glass, a quartz cluster, amber and uranium-green fruit, marbles, a diamond and cut stones. Tinted glass throws coloured caustics.
+- **Jewels**: diamonds with real dispersion, a ruby, a sapphire, an emerald, citrine, amethyst, aquamarine and rose stones, and an amethyst cluster, on a dark glossy floor under an overhead diffuser.
+- Glass drops, orbs, a prism, rippled glass (pool light), a glass ring, a diamond-cut tumbler and a ten-piece clear glass still life.
+
+All of them are path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
 
 The light reaching the floor can come from either of two engines (the demo's **Light engine** menu): **photon tracing** (rays, the default) or **wave optics** (no rays: the light is a wave pushed through the scene, so diffraction and interference appear on their own; see [Wave optics](#wave-optics-no-rays)).
 
@@ -23,7 +31,21 @@ r.add(new Drop({ top: [1, 5, -2], tip: [0.5, 0.05, 0], r1: 0.9, r2: 0.06, bend: 
 r.start();
 ```
 
-- **Primitives:** `Sphere`, `RoundBox`, `Drop` (bent, lumpy rounded cone), `Prism`, `Torus`, `RippleSlab`, `CutGlass`, `Goblet`, `GlassFruit`. Up to 12, smoothly blended.
+- **Primitives:** `Sphere`, `RoundBox`, `Drop` (bent, lumpy rounded cone), `Prism`, `Torus`, `RippleSlab`, `CutGlass`, `Goblet`, `GlassFruit`, `Gem`, `Vase`, `Crystals`. Up to 16, smoothly blended (`smooth`, `0` keeps them apart).
+- **Coloured glass and mixed materials.** Every primitive takes `color`, `density` and `glass`:
+
+  ```js
+  r.add(new Vase({ center: [-1.8, 0, -1.5], height: 3.3, radius: 0.92, color: [0.16, 0.32, 1], density: 5 }));
+  r.add(new Gem({ center: [0.4, 1.7], size: 0.48, glass: Diamond }));
+  r.add(new Gem({ center: [1.5, 1.3], size: 0.42, cut: 'emerald', color: [0.2, 0.9, 0.42], density: 2.5 }));
+  ```
+  - `color` is the colour white light takes after crossing one scene unit of the glass, and `density` multiplies its strength. It is spread over the spectrum as absorption bands (Beer–Lambert), so the photon pass, the camera pass and the wave engine all colour light by the glass's thickness. Thick parts glow deeper and the caustics are coloured.
+  - `glass` gives a primitive its own material. A scene can mix up to four glasses (`Diamond` stones beside BK7 glassware, say).
+  - Which glass a ray enters is looked up in a second baked texture, holding the nearest primitive per voxel.
+- **`Gem`** is a cut stone. `cut: 'brilliant'` is a round brilliant (57 facets, ideal proportions: table 57 %, crown 34.5°, pavilion 40.75°). `cut: 'emerald'` is a step cut with three crown and three pavilion steps and corners cut at 45°.
+  - It rests on the floor by itself: give `center` as `[x, z]`. By default a brilliant lies on a pavilion facet; tilt it with `rotation` or turn it with `spin`.
+  - Its distance is the largest of its facet planes, so facets are perfectly flat and edges sharp. Space is folded by the gem's symmetry, so the shader only evaluates one wedge's planes (5 for the brilliant).
+- **`Vase`** is a blown baluster vase, open at the top. Its outside is fluted with rounded ribs that twist up the vase (`ribs`, `rib`, `twist`), while its inside stays smooth, so every rib acts as a lens. **`Crystals`** is a quartz cluster: `count` hexagonal points with six-faced tips (faces at 38° to the axis, as in quartz), leaning out by up to `spread` degrees.
 - **`CutGlass`** is a pressed-glass tumbler: an open, slightly flared cup with a thick base, covered in faceted diamond studs, with a band of smaller diamonds and a smooth rim. Its facets scatter light into a lattice of rainbow sparkles.
 
   ```js
@@ -52,7 +74,7 @@ r.start();
    - the key light arrives through the caustic map, and its highlight on the coat is evaluated directly (no fireflies);
    - one more path per sample brings in the room's light, blocked and tinted by the glass in its way, which gives soft contact shadows. Coat reflections show the glass at grazing angles.
    - the coat's reflection direction comes either from its GGX lobe or from the room's two soft boxes, combined by multiple importance sampling (balance heuristic), so their reflections on the floor converge without waiting for the lobe to find them.
-4. **Glass.** Real Sellmeier dispersion, Fresnel reflection, and a faint spectral tint (a little more absorption in the red and violet) that shows in thick glass.
+4. **Glass.** Real Sellmeier dispersion, Fresnel reflection, a faint spectral tint (a little more absorption in the red and violet) that shows in thick glass, and per-primitive colour and material (see [Use](#use)).
 5. **Noise reduction** (`denoise`). While samples are few, single-wavelength samples leave rainbow speckle. Colour is filtered at half resolution and put back on each pixel's own brightness, so detail stays sharp. The filter is an edge-avoiding à-trous wavelet filter, guided by brightness and by an estimate of each pixel's colour noise. Real colour, like a prism's rainbow, changes smoothly between neighbouring pixels while noise jumps at random, so real colour edges and gradients survive. In the first frames after the view changes, most pixels are stretched from a few traced ones into smooth blobs, so the noise is also measured from blob to blob. That turns the coloured chunks neutral (on the tumbler, the first frame's colour error drops by half). The filter is wide at first and narrows as samples build up; from 256 samples per pixel it is off, and the converged image is untouched. `'full'` also smooths brightness while the image is very noisy.
 6. **Post.** Bloom, lens chromatic aberration, ACES tone mapping, vignette and film grain.
 
@@ -129,6 +151,18 @@ With the wave engine (`transport: 'waves'`), same machine and resolution:
 
 These are while the wave map is still refining; once it has converged the light work stops. They were measured with 32-bit fields; 16-bit fields (now the default) spend about 10% less GPU time per frame and converge the map about 1.7× sooner.
 
+### Detail levels
+
+The fps tables above are at `detail: 'standard'`. The demo now starts at Ultra with a 60 fps budget: it trades frame rate for a sharper caustic map, more photons and deeper paths, so a still image takes longer to converge. Time to a converged image of the coloured glass gallery (headless Chrome on Apple M6, 60 Hz):
+
+| Detail | Caustics converged | 256 samples/px |
+| --- | --- | --- |
+| Standard | 37 s | 45 s |
+| High | 81 s | 77 s |
+| Ultra | about 150 s (800 passes, 512 samples/px) | |
+
+The image is readable within a few seconds at every level; the rest is refinement.
+
 ### Noise at equal samples
 
 Error against a 1,400-sample reference, 512×384, photon engine, mean of 8 runs. Colour error is the RMS of each channel's difference from brightness; both errors are relative to the mean brightness.
@@ -153,7 +187,12 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 | `lightSize` | `2` | Angular diameter of the key light, degrees. `0` is a point light with hard shadows. |
 | `floorGloss` | `0.5` | Strength of the floor's clear coat: `0` matte, `1` a full dielectric coat. |
 | `floorRoughness` | `0.5` | Roughness of the coat. |
+| `detail` | — | Sets several of the options below at once: `'standard'` (1024² caustic map, 448² photons per pass, 8M voxels, 360 passes, 12 bounces), `'high'` (2048², 640², 16M, 600, 16) or `'ultra'` (2048², 768², 32M, 800, 24). The demo starts at Ultra. |
+| `maxBounces` | `12` | Glass surfaces a camera path may meet. Gems need more for their internal reflections. |
+| `causticResolution` | `1024` | Side of the caustic map. Changing it at run time rebuilds the map. |
+| `causticPasses` | `360` | Photon passes before the caustics count as converged. |
 | `ambient` | `1` | Brightness of the room (the dark studio and its two soft boxes). |
+| `topLight` | `0` | A large overhead diffuser, as in jewellery photography. It shows in reflections and refractions and lights the floor softly. |
 | `indirect` | `true` | Trace the floor's second path (room light through the glass, glossy reflections). |
 | `glassTint` | `0.12` | Extra absorption toward red and violet, per unit of glass. |
 | `targetFps` | `100` | Frame budget. `0` renders full quality every frame. |
@@ -189,7 +228,8 @@ Then open `http://localhost:8173/demo/`. `npm test` checks the glass catalogue (
 
 ## Limits
 
-- One glass material per scene, one key light, and a single floor plane that receives caustics.
+- Up to four glass materials per scene, one key light, and a single floor plane that receives caustics.
+- The wave engine bends light by the scene's main glass everywhere. It does apply each primitive's colour, but not a primitive's own `glass`.
 - Glass doesn't receive caustics from other glass, and light the glass sends upward is lost.
 - `dispersionScale` can exaggerate dispersion for visibility. The demo labels it whenever it isn't at the real value.
 - WebGL2 with `EXT_color_buffer_float` is required, which every current desktop browser supports.
@@ -207,6 +247,6 @@ src/
     primitives.js       glass shapes
   materials.js color.js gl.js
 demo/   index.html (the demo) · caustics.js
-test/   materials.test.js · waves.test.js (node --test)
+test/   materials.test.js · waves.test.js · gems.test.js (node --test)
 assets/ preview images for this README
 ```

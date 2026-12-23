@@ -2,7 +2,7 @@ import { createContext, Program, createTexture, createFramebuffer } from '../gl.
 import { cieXYZ, xyzToLinearSRGB } from '../color.js';
 import { BK7 } from '../materials.js';
 import {
-  MAX_PRIMS, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, chromaBlurFS, denoiseFS, denoiseDownFS, denoiseUpFS, renderFS, resolveFS, bakeFS,
+  MAX_PRIMS, MAX_GLASSES, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, chromaBlurFS, denoiseFS, denoiseDownFS, denoiseUpFS, renderFS, resolveFS, bakeFS,
   brightFS, blurFS, compositeFS,
 } from './glsl.js';
 import { WaveOptics, lightFrame } from './waves.js';
@@ -64,6 +64,16 @@ function sampleLambda(tab, norm, u) {
   return { nm, rgb: spectrumRGB(nm).map((v, k) => v / (norm[k] * (LAMBDA_MAX - LAMBDA_MIN) * pdf)) };
 }
 
+/**
+ * Detail levels: caustic map resolution, photons per pass (grid side), distance-field
+ * voxels, photon passes until converged and glass surfaces per camera path.
+ */
+export const DETAIL = {
+  standard: { causticResolution: 1024, photonGrid: 448, sdfVoxels: 8e6, causticPasses: 360, maxBounces: 12 },
+  high: { causticResolution: 2048, photonGrid: 640, sdfVoxels: 16e6, causticPasses: 600, maxBounces: 16 },
+  ultra: { causticResolution: 2048, photonGrid: 768, sdfVoxels: 32e6, causticPasses: 800, maxBounces: 24 },
+};
+
 const smooth = (e0, e1, x) => { const t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1); return t * t * (3 - 2 * t); };
 
 /** The room's radiance without the key light (matches envRadiance in GLSL with uAmbient = 1). */
@@ -74,10 +84,13 @@ function roomRadiance(d) {
   return 0.002 + 1.4 * box1 + 0.7 * box2;
 }
 
-/** Cosine-weighted mean of the room's radiance over the upper hemisphere (what a matte floor sees). */
-let roomIrrCache = null;
-function roomIrradiance() {
-  if (roomIrrCache) return roomIrrCache;
+/** The overhead diffuser (matches the uTopLight term of envRadiance, at strength 1). */
+const topRadiance = (d) => smooth(0.8, 0.9, d[1]);
+
+/** Cosine-weighted mean of a sky radiance over the upper hemisphere (what a matte floor sees). */
+const irrCache = new Map();
+function roomIrradiance(radiance = roomRadiance) {
+  if (irrCache.has(radiance)) return irrCache.get(radiance);
   const n = 256;
   let sum = 0;
   for (let i = 0; i < n; i++) {
@@ -85,12 +98,12 @@ function roomIrradiance() {
       // cosine-weighted stratified directions: the mean of the samples is the answer
       const u1 = (i + 0.5) / n, u2 = (j + 0.5) / n;
       const r = Math.sqrt(u1), a = 2 * Math.PI * u2;
-      sum += roomRadiance([r * Math.cos(a), Math.sqrt(1 - u1), r * Math.sin(a)]);
+      sum += radiance([r * Math.cos(a), Math.sqrt(1 - u1), r * Math.sin(a)]);
     }
   }
   const v = sum / (n * n);
-  roomIrrCache = [v, v, v];
-  return roomIrrCache;
+  irrCache.set(radiance, [v, v, v]);
+  return irrCache.get(radiance);
 }
 
 const sub = (a, b) => a.map((v, i) => v - b[i]);
@@ -151,6 +164,7 @@ export class CausticRenderer {
       lightColor: [1, 1, 1],
       lightSize: 2,            // angular diameter of the key light, degrees (soft shadows)
       ambient: 1,              // room light: the dark studio and its two soft boxes
+      topLight: 0,             // a large overhead diffuser (seen in reflections; lights the floor softly)
       indirect: true,          // second path from the floor: room light through the glass, glossy reflections
       floorGloss: 0.5,         // floor clear coat: 0 matte, 1 full dielectric coat (n = 1.5)
       floorRoughness: 0.5,
@@ -161,6 +175,7 @@ export class CausticRenderer {
       causticPasses: 360,
       renderScale: 1,
       maxSamples: 4096,
+      maxBounces: 12,          // glass surfaces a camera path may meet (gems need more)
       denoise: 'color',        // noise reduction while the image converges: 'color', 'full' or 'off'
       sdfVoxels: 8e6,
       targetFps: 100,          // frame budget; 0 renders full quality every frame
@@ -255,6 +270,15 @@ export class CausticRenderer {
 
   clear() { this.primitives = []; }
 
+  /** Set several quality settings at once: 'standard', 'high' or 'ultra' (see DETAIL). */
+  set detail(level) {
+    const d = DETAIL[level];
+    if (!d) throw new Error(`lightjs: unknown detail level ${level}`);
+    Object.assign(this, d);
+    this._detail = level;
+  }
+  get detail() { return this._detail ?? 'custom'; }
+
   /** Direction the light travels (unit vector, pointing down). */
   get lightDir() {
     const e = this.lightElevation * DEG, a = this.lightAzimuth * DEG;
@@ -282,10 +306,20 @@ export class CausticRenderer {
     return norm(d.map((x, i) => x + t * (Math.cos(a) * u[i] + Math.sin(a) * v[i])));
   }
 
-  /** Refractive index used for a wavelength (after dispersionScale). */
-  effectiveIndex(nm) {
-    const nd = this.glass.index(587.6);
-    return nd + this.dispersionScale * (this.glass.index(nm) - nd);
+  /** Refractive index used for a wavelength (after dispersionScale), of the renderer's glass or another. */
+  effectiveIndex(nm, glass = this.glass) {
+    const nd = glass.index(587.6);
+    return nd + this.dispersionScale * (glass.index(nm) - nd);
+  }
+
+  /** The glasses in use: the renderer's first, then those primitives ask for (at most MAX_GLASSES). */
+  _glassSlots() {
+    const slots = [this.glass];
+    for (const p of this.primitives) {
+      if (p.glass && !slots.includes(p.glass)) slots.push(p.glass);
+    }
+    if (slots.length > MAX_GLASSES) throw new Error(`lightjs: at most ${MAX_GLASSES} different glasses in a scene`);
+    return slots;
   }
 
   cameraBasis() {
@@ -357,6 +391,7 @@ export class CausticRenderer {
   /** Render one frame: refine caustics and the image, then post-process. */
   frame(time = performance.now() / 1000) {
     this._resize();
+    if (this.photonGrid !== this._builtGrid || this.causticResolution !== this._builtRes) this._rebuildCausticTargets();
     const sceneSig = this._sceneSignature();
     if (sceneSig !== this._sceneSig) {
       this._sceneSig = sceneSig;
@@ -505,9 +540,21 @@ export class CausticRenderer {
     this.meshCount = idx.length;
   }
 
+  /** Caustic map or photon grid resized (e.g. a new detail level): new targets, caustics restart. */
+  _rebuildCausticTargets() {
+    const gl = this.gl;
+    for (const t of [this.causticFrame, ...this.causticAcc, ...this.causticChroma, ...this.photonHits]) gl.deleteTexture(t);
+    for (const fb of [this.causticFrameFb, ...this.causticAccFb, ...this.causticChromaFb, ...this.photonHitsFb]) gl.deleteFramebuffer(fb);
+    if (this.photonGrid !== this._builtGrid) this._buildMesh();
+    this._buildCausticTargets();
+    this.reset();
+  }
+
   _buildCausticTargets() {
     const gl = this.gl;
     const C = this.causticResolution;
+    this._builtRes = C;
+    this._builtGrid = this.photonGrid;
     this.causticFrame = createTexture(gl, C, C, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT });
     this.causticFrameFb = createFramebuffer(gl, [this.causticFrame]);
     this.causticAcc = [createTexture(gl, C, C), createTexture(gl, C, C)];
@@ -557,9 +604,9 @@ export class CausticRenderer {
 
   _sceneSignature() {
     return JSON.stringify([
-      this.primitives.map((p) => p.encode()), this.glass.id, this.dispersionScale, this.absorption, this.glassTint, this.smooth,
+      this.primitives.map((p) => [p.encode(), p.sigma, p.glass?.id ?? 0]), this.sdfVoxels, this.glass.id, this.dispersionScale, this.absorption, this.glassTint, this.smooth,
       this.lightElevation, this.lightAzimuth, this.lightIntensity, this.lightColor, this.lightSize, this.spot, this.region,
-      this.floorTone, this.floorGloss, this.floorRoughness, this.ambient, this.indirect,
+      this.floorTone, this.floorGloss, this.floorRoughness, this.ambient, this.topLight, this.indirect,
       this.transport, this.waveGrid, this.waveScale, this.wavelength, this.waveChroma, this.waveLayer,
     ]);
   }
@@ -580,8 +627,13 @@ export class CausticRenderer {
       U.uPBoxC.set([0, 1, 2].map((k) => (e.box[k] + e.box[k + 3]) / 2), i * 4);
       U.uPBoxE.set([0, 1, 2].map((k) => (e.box[k + 3] - e.box[k]) / 2 + pad), i * 4);
     });
-    const table = new Float32Array(32);
-    for (let i = 0; i < 32; i++) table[i] = this.effectiveIndex(380 + (340 * i) / 31);
+    // glass slots: the renderer's glass, then every other glass a primitive asks for
+    const slots = this._glassSlots();
+    const pm = new Float32Array(MAX_PRIMS * 4);
+    this.primitives.forEach((p, i) => pm.set([...p.sigma, slots.indexOf(p.glass ?? this.glass)], i * 4));
+    U.uPM = pm;
+    const table = new Float32Array(32 * MAX_GLASSES);
+    slots.forEach((g, k) => { for (let i = 0; i < 32; i++) table[32 * k + i] = this.effectiveIndex(380 + (340 * i) / 31, g); });
     this._top = Math.max(1, ...enc.map((e) => e.bound[1] + e.bound[3])) + 0.5;
     for (const P of [this.programs.photonTrace, this.programs.render, this.programs.bake]) {
       P.use();
@@ -590,7 +642,7 @@ export class CausticRenderer {
       P.set('uSmooth', this.smooth);
       P.set('uNTable', table);
     }
-    const geomSig = JSON.stringify([enc, this.smooth]);
+    const geomSig = JSON.stringify([enc, this.smooth, this.sdfVoxels]);
     if (geomSig !== this._geomSig) {
       this._geomSig = geomSig;
       this._geomChanges++;
@@ -632,6 +684,15 @@ export class CausticRenderer {
         [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) {
         gl.texParameteri(gl.TEXTURE_3D, k, v);
       }
+      // the nearest primitive per voxel (which glass a ray enters)
+      if (this.matTex) gl.deleteTexture(this.matTex);
+      this.matTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_3D, this.matTex);
+      gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8UI, dims[0], dims[1], dims[2]);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
+        [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) {
+        gl.texParameteri(gl.TEXTURE_3D, k, v);
+      }
       this._sdfKey = key;
       this._bakeFb ??= gl.createFramebuffer();
     }
@@ -642,11 +703,14 @@ export class CausticRenderer {
     gl.bindVertexArray(this.emptyVao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this._bakeFb);
     gl.viewport(0, 0, dims[0], dims[1]);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     for (let z = 0; z < dims[2]; z++) {
       gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.sdfTex, 0, z);
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, this.matTex, 0, z);
       B.set('uSlice', z);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     const voxel = Math.max(...step);
@@ -680,8 +744,12 @@ export class CausticRenderer {
       const k = this.causticFrames + (this._prevPass ? 1 : 0);
       const u = (0.5 + k * 0.6180339887) % 1;
       const { nm, rgb } = sampleLambda(this._lamTab, this._cwNorm, u);
+      const iors = new Float32Array(MAX_GLASSES);
+      this._glassSlots().forEach((g, i) => { iors[i] = this.effectiveIndex(nm, g); });
       this._pass = {
-        ior: this.effectiveIndex(nm),
+        nm,
+        iors,
+        ior: iors[0],
         absorb: this.absorptionAt(nm),
         dir: this._lightDirSample(k),
         rgb,
@@ -700,7 +768,9 @@ export class CausticRenderer {
     T.set('uRegion', this.region);
     T.set('uLightDir', this._pass.dir);
     T.set('uTop', this._top);
-    T.set('uIor', this._pass.ior);
+    T.set('uIorS', this._pass.iors);
+    T.set('uLambda', this._pass.nm);
+    T.texture('uMatTex', this.matTex, 5, gl.TEXTURE_3D);
     T.set('uAbsorbL', this._pass.absorb);
     T.set('uJitter', this._pass.jitter);
     gl.bindVertexArray(this.emptyVao);
@@ -881,10 +951,22 @@ export class CausticRenderer {
       lambda: nms.map((nm) => l555 * (1 + this.waveChroma * (nm / 555 - 1))),
       n: ns,
       absorb: nms.map((nm) => this.absorptionAt(nm)),
+      matAbs: this._waveTints(nms),
       w1, w2,
-      sdf: () => ({ tex: this.sdfTex, ...this._sdfU }),
+      sdf: () => ({ tex: this.sdfTex, matTex: this.matTex, ...this._sdfU }),
       out: this.causticFrameFb, outSize: this.causticResolution,
     });
+  }
+
+  /** Each primitive's tint at the two wavelengths of a wave pass (extra absorption, 1/unit). */
+  _waveTints(nms) {
+    const out = new Float32Array(32);
+    const band = (nm) => { const b = 1 - smooth(455, 530, nm), r = smooth(560, 625, nm); return [r, 1 - b - r, b]; };
+    this.primitives.forEach((p, i) => {
+      const s = p.sigma;
+      nms.forEach((nm, k) => { const w = band(nm); out[2 * i + k] = s[0] * w[0] + s[1] * w[1] + s[2] * w[2]; });
+    });
+    return out;
   }
 
   /** One frame of wave work: a bounded number of GPU passes of the current propagation. */
@@ -925,6 +1007,8 @@ export class CausticRenderer {
     gl.viewport(0, 0, sw, sh);
     P.texture('uCaustic', this._causticView ?? this.causticAcc[this._ccur], 0);
     P.texture('uSdfTex', this.sdfTex, 3, gl.TEXTURE_3D);
+    P.texture('uMatTex', this.matTex, 5, gl.TEXTURE_3D);
+    P.set('uMaxBounces', Math.max(2, Math.round(this.maxBounces)));
     P.set('uCausticSize', [this.causticResolution, this.causticResolution]);
     P.set('uRegion', this._mapRegion ?? this.region);
     P.set('uRes', [this._rw, this._rh]);
@@ -951,7 +1035,9 @@ export class CausticRenderer {
     P.set('uFloorRough', Math.max(0.02, this.floorRoughness));
     P.set('uAmbient', this.ambient);
     P.set('uIndirect', this.indirect);
-    P.set('uRoomIrr', roomIrradiance().map((v) => v * this.ambient));
+    const top = roomIrradiance(topRadiance)[0] * this.topLight;
+    P.set('uRoomIrr', roomIrradiance().map((v) => v * this.ambient + top));
+    P.set('uTopLight', this.topLight);
     // key light disc: same total power as before whatever its size
     const sunR = Math.max(0.25, this.lightSize / 2) * DEG;
     P.set('uSunCos', Math.cos(sunR));
