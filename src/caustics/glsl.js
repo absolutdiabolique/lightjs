@@ -807,27 +807,39 @@ void main() {
 // brightness. Step 1: 2 x 2 average, plus how noisy that colour is. Single-wavelength
 // samples make neighbouring pixels' colours jump at random, while real colour (a
 // rainbow on the floor) changes smoothly, so the spread of colour (rgb over
-// brightness) over the 4 x 4 full-resolution pixels around the block estimates the
-// noise. Alpha holds that variance for the half-resolution pixel (a mean of 4).
+// brightness) over 4 x 4 full-resolution pixels around the block estimates the
+// noise. While only some pixels are traced yet, the rest are stretched from them into
+// smooth blobs uSpacing pixels apart, and colour does not jump inside a blob. So a
+// second estimate takes the 4 x 4 points uSpacing apart, one per blob, and the two
+// are blended by uBlob, the share of pixels still stretched. Alpha holds the variance
+// for the half-resolution pixel: a mean of 4 independent pixels, or of one blob.
 export const denoiseDownFS = /* glsl */ `#version 300 es
 precision highp float;
 uniform sampler2D uSrc;
+uniform int uSpacing;
+uniform float uBlob;
 out vec4 o;
 float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 void main() {
   ivec2 b = ivec2(gl_FragCoord.xy) * 2, hi = textureSize(uSrc, 0) - 1;
-  vec3 sum = vec3(0.0), hs = vec3(0.0), hs2 = vec3(0.0);
-  for (int dy = -1; dy <= 2; dy++)
-    for (int dx = -1; dx <= 2; dx++) {
-      vec3 c = texelFetch(uSrc, clamp(b + ivec2(dx, dy), ivec2(0), hi), 0).rgb;
-      vec3 h = c / max(lum(c), 1e-4);
-      hs += h;
-      hs2 += h * h;
-      if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) sum += c;
-    }
-  vec3 m = hs / 16.0;
-  vec3 v = max(hs2 / 16.0 - m * m, 0.0);
-  o = vec4(sum * 0.25, (v.r + v.g + v.b) * 0.25);
+  vec3 sum = vec3(0.0);
+  float var[2] = float[2](0.0, 0.0);
+  for (int pass = 0; pass < (uBlob > 0.0 ? 2 : 1); pass++) {
+    int sp = pass == 0 ? 1 : uSpacing;
+    vec3 hs = vec3(0.0), hs2 = vec3(0.0);
+    for (int dy = -1; dy <= 2; dy++)
+      for (int dx = -1; dx <= 2; dx++) {
+        vec3 c = texelFetch(uSrc, clamp(b + ivec2(dx, dy) * sp, ivec2(0), hi), 0).rgb;
+        vec3 h = c / max(lum(c), 1e-4);
+        hs += h;
+        hs2 += h * h;
+        if (pass == 0 && dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) sum += c;
+      }
+    vec3 m = hs / 16.0;
+    vec3 v = max(hs2 / 16.0 - m * m, 0.0);
+    var[pass] = v.r + v.g + v.b;
+  }
+  o = vec4(sum * 0.25, mix(var[0] * 0.25, var[1], uBlob));
 }`;
 
 // Step 2: one level of an edge-avoiding a-trous wavelet filter (5 x 5 B3-spline taps,

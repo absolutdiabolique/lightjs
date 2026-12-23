@@ -995,6 +995,12 @@ export class CausticRenderer {
     P.denoiseDown.use();
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.denoiseLowFb[0]);
     P.denoiseDown.texture('uSrc', src, 0);
+    // Until every pixel has a sample, the untraced ones are stretched into blobs from
+    // pixels this far apart. The blob-scale noise estimate counts by the cube of their
+    // share: it matters most in the first frames, and fades before it can blur real
+    // colour gradients that its wider window also picks up.
+    P.denoiseDown.set('uSpacing', this._divisor);
+    P.denoiseDown.set('uBlob', Math.pow(Math.max(0, 1 - this.samples), 3));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     const D = P.denoise.use();
     D.set('uMode', full ? 1 : 0);
