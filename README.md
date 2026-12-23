@@ -8,7 +8,7 @@ Real-time spectral caustics in the browser, on the GPU (WebGL2, no build step, n
 
 **[Open the 3D spectral caustics demo →](https://absolutdiabolique.github.io/lightjs/demo/)**
 
-Glass drops, orbs, a prism, rippled glass (pool light) and a glass ring, path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
+Glass drops, orbs, a prism, rippled glass (pool light), a glass ring and a diamond-cut tumbler, path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
 
 ## Use
 
@@ -21,7 +21,13 @@ r.add(new Drop({ top: [1, 5, -2], tip: [0.5, 0.05, 0], r1: 0.9, r2: 0.06, bend: 
 r.start();
 ```
 
-- **Primitives:** `Sphere`, `RoundBox`, `Drop` (bent, lumpy rounded cone), `Prism`, `Torus`, `RippleSlab`. Up to 8, smoothly blended.
+- **Primitives:** `Sphere`, `RoundBox`, `Drop` (bent, lumpy rounded cone), `Prism`, `Torus`, `RippleSlab`, `CutGlass`. Up to 8, smoothly blended.
+- **`CutGlass`** is a pressed-glass tumbler: an open, slightly flared cup with a thick base, covered in faceted diamond studs, with a band of smaller diamonds and a smooth rim. Its facets scatter light into a lattice of rainbow sparkles.
+
+  ```js
+  r.add(new CutGlass({ center: [0, 0, 0], height: 2.6, radius: 1, flare: 1.12, cells: 22, depth: 0.3 }));
+  ```
+  `cells` is the number of diamonds around; `depth` is the stud height as a fraction of a diamond's width; `wall` and `base` set the glass thickness.
 - **Glasses:** `BK7`, `FusedSilica`, `SF11`, `Water`, `Diamond` (real Sellmeier dispersion), or `dielectric(n)`.
 
 ## How it works
@@ -62,6 +68,7 @@ Measured on a Mac mini (Apple M6) at 1920×1080, uncapped:
 | Prism | 244 fps | 223 fps | under 5.8 ms |
 | Rippled glass | 162 fps | 168 fps | under 8.0 ms |
 | Ring | 156 fps | 138 fps | under 8.6 ms |
+| Diamond-cut tumbler | 164 fps | 157 fps | under 9.4 ms |
 
 With motion turned on, drops run at 136 fps and rippled glass at 128 fps.
 

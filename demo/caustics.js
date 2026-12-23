@@ -1,4 +1,4 @@
-import { CausticRenderer, Drop, Sphere, Prism, Torus, RippleSlab, Glasses } from '../src/index.js';
+import { CausticRenderer, Drop, Sphere, Prism, Torus, RippleSlab, CutGlass, Glasses } from '../src/index.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -44,6 +44,12 @@ const presets = {
     camera: { target: [0, 0.4, 0], yaw: 10, pitch: 7, distance: 7.5, fov: 46 },
     light: [70, 15], dispersion: 4, spot: [0, 0.5, 6], aperture: 0.04,
   },
+  tumbler: {
+    // pressed-glass tumbler with a diamond pattern; a tight caustic region puts more photons on its facets
+    prims: () => [new CutGlass({ center: [0, 0, 0], height: 2.6, radius: 1.0, flare: 1.12, cells: 22 })],
+    camera: { target: [0, 0.95, 1.1], yaw: 6, pitch: 19, distance: 7.6, fov: 38 },
+    light: [46, -12], dispersion: 4, spot: [0, 1.2, 5.5], aperture: 0.05, region: [-4, -3.5, 8, 9],
+  },
   torus: {
     prims: () => [
       new Torus({ center: [0, 0.36, 0], radius: 1.5, tube: 0.36 }),
@@ -65,7 +71,7 @@ function loadPreset(name) {
   r.floorTone = p.floorTone ?? 0.22;
   r.lightIntensity = p.intensity ?? 1.6;
   r.lightColor = p.color ?? [1, 0.93, 0.85];
-  r.region = [-8, -6, 16, 16];
+  r.region = p.region ?? [-8, -6, 16, 16];
   r.reset();
   $('elev').value = p.light[0];
   $('azim').value = p.light[1];

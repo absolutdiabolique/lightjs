@@ -56,6 +56,46 @@ float sdRoundCone(vec3 p, vec3 a, vec3 b, float r1, float r2) {
   return (sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
 }
 
+// Height of the diamond studs at cell coordinates: a counts cells around, v
+// cells up. Cells form a staggered diamond lattice (a square grid turned 45°),
+// each a four-sided pyramid with ridges running around and up.
+float diamondStud(float a, float v) {
+  vec2 f = abs(fract(vec2(a + v, a - v)) - 0.5);
+  return 1.0 - 2.0 * max(f.x, f.y);
+}
+
+// Pressed-glass tumbler, base at q.y = 0: B = (base radius, top radius, wall,
+// base thickness), C = (cells around, stud height, edge rounding).
+float sdCutGlass(vec3 q, float H, vec4 B, vec4 C) {
+  float r = length(q.xz);
+  float k = (B.y - B.x) / H;                    // radius slope (flare)
+  float R = B.x + k * q.y;
+  float cs = inversesqrt(1.0 + k * k);
+  float N = C.x, dep = C.y, rr = C.z;
+  float yn = q.y / H;
+  float a = atan(q.z, q.x) * (N / 6.2831853);
+  float cell = 6.2831853 * R / N;               // a cell's width here: square-looking diamonds
+  float h = 0.0;
+  if (yn > 0.07 && yn < 0.74) {
+    float v = (q.y - 0.07 * H) / cell;
+    h = dep * diamondStud(a, v);
+  } else if (yn > 0.775 && yn < 0.885) {
+    float v = (q.y - 0.775 * H) / (0.5 * cell);
+    h = 0.5 * dep * diamondStud(2.0 * a + 0.5, v);
+  } else if (yn > 0.745 && yn < 0.77) {
+    h = 0.25 * dep;                             // the plain raised ring between the bands
+  }
+  // outer solid: flared cylinder with studs, rounded edges
+  vec2 wo = vec2((r - R - h) * cs, abs(q.y - 0.5 * H) - 0.5 * H) + rr;
+  float outer = length(max(wo, 0.0)) + min(max(wo.x, wo.y), 0.0) - rr;
+  // the open cavity: smooth inner wall above the thick base
+  vec2 wi = vec2((r - (R - B.z)) * cs, B.w - q.y) + rr;
+  float cavity = length(max(wi, 0.0)) + min(max(wi.x, wi.y), 0.0) - rr;
+  // stud facets slope by up to 2.83 dep / cell: scale to keep a safe distance bound
+  float g = 2.83 * dep / (6.2831853 * B.x / N);
+  return max(outer, -cavity) * inversesqrt(1.0 + g * g);
+}
+
 float primSDF(int i, vec3 p) {
   vec4 A = uPA[i], B = uPB[i], C = uPC[i];
   int type = int(uPR0[i].w + 0.5);
@@ -82,6 +122,8 @@ float primSDF(int i, vec3 p) {
   } else if (type == 4) {
     vec2 t = vec2(length(q.xz) - B.x, q.y);
     return length(t) - B.y;
+  } else if (type == 6) {
+    return sdCutGlass(q, A.w, B, C);
   } else {
     float f = C.y, ph = C.z;
     vec2 w = q.xz;
@@ -455,7 +497,10 @@ float fbm(vec2 p) {
 
 vec3 causticAt(vec2 xz) {
   vec2 uv = (xz - uRegion.xy) / uRegion.zw;
-  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return vec3(1.0);
+  // the outermost texels catch fewer photons (triangles there land partly outside):
+  // treat them as outside the map, so its edge leaves no seam on the floor
+  vec2 m = 1.5 / uCausticSize;
+  if (any(lessThan(uv, m)) || any(greaterThan(uv, 1.0 - m))) return vec3(1.0);
   vec2 p = uv * uCausticSize - 0.5;
   ivec2 i = ivec2(floor(p));
   vec2 f = fract(p);

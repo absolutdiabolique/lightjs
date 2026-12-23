@@ -143,3 +143,28 @@ export class RippleSlab extends Primitive {
       box: worldBox(this.center, rot, [-w / 2, -t / 2 - a, -d / 2], [w / 2, t / 2 + a, d / 2]) };
   }
 }
+
+/**
+ * A pressed-glass tumbler with a diamond pattern: an open, slightly flared
+ * cup with a smooth inner wall and a thick base. Its outside carries pyramid
+ * studs on a staggered diamond grid (`cells` around), then a plain ring, a band
+ * of half-size diamonds and a smooth rim. `center` is the middle of its base.
+ */
+export class CutGlass extends Primitive {
+  constructor({ center = [0, 0, 0], height = 2.6, radius = 1, flare = 1.12, wall = 0.08, base = 0.35,
+    cells = 22, depth = 0.3, round = 0.03, rotation } = {}) {
+    super(rotation);
+    Object.assign(this, { center, height, radius, flare, wall, base, cells, depth, round });
+  }
+  encode() {
+    const rot = rotationRows(this.rotation);
+    const H = this.height, Rb = this.radius, Rt = this.radius * this.flare;
+    const N = Math.max(3, Math.round(this.cells));
+    // stud height as a fraction of a cell's width at mid height
+    const dep = this.depth * (2 * Math.PI * ((Rb + Rt) / 2)) / N;
+    const Rm = Math.max(Rb, Rt) + dep + this.round;
+    const mid = [0, 1, 2].map((i) => this.center[i] + rot[1][i] * (H / 2));
+    return { type: 6, A: [...this.center, H], B: [Rb, Rt, this.wall, this.base], C: [N, dep, this.round, 0],
+      rot, bound: [...mid, Math.hypot(Rm, H / 2)], box: worldBox(this.center, rot, [-Rm, 0, -Rm], [Rm, H, Rm]) };
+  }
+}
