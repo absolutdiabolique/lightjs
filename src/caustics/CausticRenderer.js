@@ -2,7 +2,7 @@ import { createContext, Program, createTexture, createFramebuffer } from '../gl.
 import { cieXYZ, xyzToLinearSRGB } from '../color.js';
 import { BK7 } from '../materials.js';
 import {
-  MAX_PRIMS, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, renderFS, resolveFS, bakeFS,
+  MAX_PRIMS, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, chromaBlurFS, renderFS, resolveFS, bakeFS,
   brightFS, blurFS, compositeFS,
 } from './glsl.js';
 import { WaveOptics, lightFrame } from './waves.js';
@@ -135,6 +135,8 @@ export class CausticRenderer {
       waveGrid: 512,           // waves: field resolution (power of two)
       waveScale: 1,            // waves: wavelength, as a multiple of 2.5 grid cells at 555 nm (more = more diffraction)
       wavelength: null,        // waves: or an explicit wavelength at 555 nm, scene units
+      waveColorBlur: 3,        // waves: smooth the caustics' colour (not brightness) over this many wavelengths; 0 = off
+      waveChroma: 0,           // waves: 0 = every colour diffracts alike (white fringes), 1 = physical wavelengths (coloured fringes)
       waveLayer: 0.08,         // waves: thickness of the propagation layers, scene units
       waveMargin: 0.15,        // waves: margin of the field around the glass's outline, fraction of its size
       wavePasses: 48,          // waves: propagations (two wavelengths each) until converged
@@ -184,6 +186,7 @@ export class CausticRenderer {
       photonTrace: new Program(gl, fullscreenVS, photonTraceFS),
       photon: new Program(gl, photonVS, photonFS),
       accumulate: new Program(gl, fullscreenVS, accumulateFS),
+      chromaBlur: new Program(gl, fullscreenVS, chromaBlurFS),
       render: new Program(gl, fullscreenVS, renderFS),
       resolve: new Program(gl, fullscreenVS, resolveFS),
       bake: new Program(gl, fullscreenVS, bakeFS),
@@ -343,6 +346,7 @@ export class CausticRenderer {
     this._slice = 0;
     this._prevPass = null;
     this._waveGen = null;
+    this._causticView = null;
     this._resetView();
     // a new scene may be much cheaper or dearer: restart the budget near the fine end
     // (a heavy scene steps up within a few frames)
@@ -467,6 +471,9 @@ export class CausticRenderer {
     this.causticFrameFb = createFramebuffer(gl, [this.causticFrame]);
     this.causticAcc = [createTexture(gl, C, C), createTexture(gl, C, C)];
     this.causticAccFb = this.causticAcc.map((t) => createFramebuffer(gl, [t]));
+    // wave mode: the map with its colour smoothed (an intermediate and the result)
+    this.causticChroma = [createTexture(gl, C, C), createTexture(gl, C, C)];
+    this.causticChromaFb = this.causticChroma.map((t) => createFramebuffer(gl, [t]));
     const N = this.photonGrid;
     // two hit buffers: one pass is traced while the previous one is splatted
     this.photonHits = [createTexture(gl, N, N), createTexture(gl, N, N)];
@@ -507,7 +514,7 @@ export class CausticRenderer {
       this.primitives.map((p) => p.encode()), this.glass.id, this.dispersionScale, this.absorption, this.glassTint, this.smooth,
       this.lightElevation, this.lightAzimuth, this.lightIntensity, this.lightColor, this.lightSize, this.spot, this.region,
       this.floorTone, this.floorGloss, this.floorRoughness, this.ambient, this.indirect,
-      this.transport, this.waveGrid, this.waveScale, this.wavelength, this.waveLayer,
+      this.transport, this.waveGrid, this.waveScale, this.wavelength, this.waveChroma, this.waveLayer,
     ]);
   }
 
@@ -714,6 +721,33 @@ export class CausticRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this._ccur = 1 - this._ccur;
     this.causticFrames++;
+    this._causticView = this.transport === 'waves' && this.waveColorBlur > 0 ? this._smoothColour(region) : null;
+  }
+
+  /**
+   * Wave mode: the caustic map with its colour averaged over a few wavelengths
+   * while each texel keeps its brightness. The magnified wavelength makes each
+   * colour's interference fringes visible and slightly offset (real ones are far
+   * too fine to see), which would tint every fringe; dispersion's rainbows are
+   * broader and survive.
+   */
+  _smoothColour(region) {
+    const gl = this.gl, C = this.causticResolution, B = this.programs.chromaBlur;
+    const sigma = this.waveColorBlur * this.waveLength555;
+    B.use();
+    gl.bindVertexArray(this.emptyVao);
+    gl.viewport(0, 0, C, C);
+    const src = this.causticAcc[this._ccur];
+    for (let pass = 0; pass < 2; pass++) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticChromaFb[pass]);
+      B.texture('uSrc', pass === 0 ? src : this.causticChroma[0], 0);
+      B.texture('uOrig', src, 1);
+      B.set('uStep', pass === 0 ? [1, 0] : [0, 1]);
+      B.set('uSigma', Math.min(9, Math.max(0.5, (sigma * C) / region[2 + pass])));
+      B.set('uPass', pass);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    return this.causticChroma[1];
   }
 
   /**
@@ -788,12 +822,17 @@ export class CausticRenderer {
       free.push(w);
     }
     const l555 = this.waveLength555;
+    // The magnified wavelength magnifies how differently each colour diffracts too: fringes
+    // of red, green and blue land apart, where real light's are far too fine to see. So by
+    // default every colour diffracts at the 555 nm scale; the glass's index at each wavelength
+    // still bends the colours apart, so dispersion makes the rainbows.
+    const ns = nms.map((nm) => this.effectiveIndex(nm));
     const [w1, w2] = nms.map((nm) => spectrumRGB(nm).map((v, i) => v / this._cwNorm[i]));
     this._waveInfo = { layers: M, free: free.length, plane: P.plane, floor };
     return this._waves.propagate({
       dir, plane: P.plane, wStart: P.w0, layers, free, floor,
-      lambda: nms.map((nm) => (l555 * nm) / 555),
-      n: nms.map((nm) => this.effectiveIndex(nm)),
+      lambda: nms.map((nm) => l555 * (1 + this.waveChroma * (nm / 555 - 1))),
+      n: ns,
       absorb: nms.map((nm) => this.absorptionAt(nm)),
       w1, w2,
       sdf: () => ({ tex: this.sdfTex, ...this._sdfU }),
@@ -834,7 +873,7 @@ export class CausticRenderer {
     gl.bindVertexArray(this.emptyVao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.sampleFb);
     gl.viewport(0, 0, sw, sh);
-    P.texture('uCaustic', this.causticAcc[this._ccur], 0);
+    P.texture('uCaustic', this._causticView ?? this.causticAcc[this._ccur], 0);
     P.texture('uSdfTex', this.sdfTex, 3, gl.TEXTURE_3D);
     P.set('uCausticSize', [this.causticResolution, this.causticResolution]);
     P.set('uRegion', this._mapRegion ?? this.region);

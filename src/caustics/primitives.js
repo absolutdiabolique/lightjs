@@ -168,3 +168,50 @@ export class CutGlass extends Primitive {
       rot, bound: [...mid, Math.hypot(Rm, H / 2)], box: worldBox(this.center, rot, [-Rm, 0, -Rm], [Rm, H, Rm]) };
   }
 }
+
+/**
+ * A stemmed wine glass: a thin, tulip-shaped bowl (part of an ellipse turned
+ * about y, cut open at the rim), a slim stem with a knop and a thin round foot.
+ * `center` is the middle of its foot, on the floor.
+ */
+export class Goblet extends Primitive {
+  constructor({ center = [0, 0, 0], height = 3, bowlRadius = 0.85, bowlDepth = 1.05, wall = 0.06, stem = 0.08,
+    foot = 0.75, footThickness = 0.08, knop = 0.16, rotation } = {}) {
+    super(rotation);
+    Object.assign(this, { center, height, bowlRadius, bowlDepth, wall, stem, foot, footThickness, knop });
+  }
+  encode() {
+    const rot = rotationRows(this.rotation);
+    const H = this.height, b = this.bowlDepth;
+    // the rim sits a little above the bowl's widest point, so it closes in slightly
+    const yc = H - 0.55 * b;
+    const Rm = Math.max(this.bowlRadius, this.foot) + this.wall;
+    const mid = [0, 1, 2].map((i) => this.center[i] + rot[1][i] * (H / 2));
+    return { type: 7, A: [...this.center, H], B: [this.bowlRadius, b, this.wall, this.stem],
+      C: [this.foot, this.footThickness, yc, this.knop],
+      rot, bound: [...mid, Math.hypot(Rm, H / 2)], box: worldBox(this.center, rot, [-Rm, 0, -Rm], [Rm, H, Rm]) };
+  }
+}
+
+/**
+ * A glass apple or pear (`kind`), about `size` in radius, with a dimple at each
+ * end, soft lobes around its lower half and a curved stem. `center` is the
+ * middle of its body: an upright apple rests on the floor at y = 0.9 size, an
+ * upright pear at y = 1.25 size. `rotation` lays it on its side.
+ */
+export class GlassFruit extends Primitive {
+  constructor({ center = [0, 0.5, 0], size = 0.55, kind = 'apple', dimple = 0.22, lobes = 0.025, stem = 0.45, rotation } = {}) {
+    super(rotation);
+    Object.assign(this, { center, size, kind, dimple, lobes, stem });
+  }
+  encode() {
+    const rot = rotationRows(this.rotation);
+    const R = this.size, pear = this.kind === 'pear';
+    const top = (pear ? 1.53 : 0.9) * R + this.stem * R + 0.1 * R;
+    const lo = [-1.1 * R, -(pear ? 1.3 : 0.95) * R, -1.1 * R], hi = [1.1 * R, top, 1.1 * R];
+    const box = worldBox(this.center, rot, lo, hi);
+    const mid = [0, 1, 2].map((i) => (box[i] + box[i + 3]) / 2);
+    return { type: 8, A: [...this.center, R], B: [pear ? 1 : 0, this.dimple, this.lobes, this.stem], C: [0, 0, 0, 0],
+      rot, bound: [...mid, Math.hypot(1.1 * R, (hi[1] - lo[1]) / 2) + 0.01], box };
+  }
+}

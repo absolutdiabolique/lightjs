@@ -8,7 +8,7 @@ Real-time spectral caustics in the browser, on the GPU (WebGL2, no build step, n
 
 **[Open the 3D spectral caustics demo →](https://absolutdiabolique.github.io/lightjs/demo/)**
 
-Glass drops, orbs, a prism, rippled glass (pool light), a glass ring and a diamond-cut tumbler, path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
+Glass drops, orbs, a prism, rippled glass (pool light), a glass ring, a diamond-cut tumbler and a ten-piece glass still life (a wine glass, the tumbler, glass fruit, a prism, a ring, marbles and a cube), path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
 
 The light reaching the floor can come from either of two engines (the demo's **Light engine** menu): **photon tracing** (rays, the default) or **wave optics** (no rays: the light is a wave pushed through the scene, so diffraction and interference appear on their own; see [Wave optics](#wave-optics-no-rays)).
 
@@ -23,13 +23,19 @@ r.add(new Drop({ top: [1, 5, -2], tip: [0.5, 0.05, 0], r1: 0.9, r2: 0.06, bend: 
 r.start();
 ```
 
-- **Primitives:** `Sphere`, `RoundBox`, `Drop` (bent, lumpy rounded cone), `Prism`, `Torus`, `RippleSlab`, `CutGlass`. Up to 8, smoothly blended.
+- **Primitives:** `Sphere`, `RoundBox`, `Drop` (bent, lumpy rounded cone), `Prism`, `Torus`, `RippleSlab`, `CutGlass`, `Goblet`, `GlassFruit`. Up to 12, smoothly blended.
 - **`CutGlass`** is a pressed-glass tumbler: an open, slightly flared cup with a thick base, covered in faceted diamond studs, with a band of smaller diamonds and a smooth rim. Its facets scatter light into a lattice of rainbow sparkles.
 
   ```js
   r.add(new CutGlass({ center: [0, 0, 0], height: 2.6, radius: 1, flare: 1.12, cells: 22, depth: 0.3 }));
   ```
   `cells` is the number of diamonds around; `depth` is the stud height as a fraction of a diamond's width; `wall` and `base` set the glass thickness.
+- **`Goblet`** is a stemmed wine glass: a thin tulip-shaped bowl, a stem with a knop and a round foot. **`GlassFruit`** is a solid glass apple or pear with a dimple at each end, soft lobes and a curved stem.
+
+  ```js
+  r.add(new Goblet({ center: [-1.2, 0, -1], height: 3, bowlRadius: 0.82, bowlDepth: 1 }));
+  r.add(new GlassFruit({ kind: 'pear', center: [0.1, 0.6, -0.4], size: 0.48 }));
+  ```
 - **Glasses:** `BK7`, `FusedSilica`, `SF11`, `Water`, `Diamond` (real Sellmeier dispersion), or `dielectric(n)`.
 - **Light engine:** `r.transport = 'waves'` switches the floor's light from photon tracing to wave optics.
 
@@ -50,20 +56,22 @@ Both passes accumulate progressively. Caustics don't depend on the camera, so or
 
 ## Wave optics (no rays)
 
-[![The diamond-cut tumbler lit by the wave engine: a speckled rainbow lattice and diffraction fringes in its shadow](assets/waves.jpg)](https://absolutdiabolique.github.io/lightjs/demo/)
+[![The diamond-cut tumbler lit by the wave engine: diffraction fringes ring its shadow](assets/waves.jpg)](https://absolutdiabolique.github.io/lightjs/demo/)
 
 With `transport: 'waves'`, step 1 above is replaced by a wave simulation. Nothing is traced: the key light is a wave field, and the floor's caustic map is its intensity where it meets the floor.
 
 1. **Layers across the light.** The field lives on planes perpendicular to the light, covering the glass's outline as the light sees it. It starts as 1 (the bare light) and is stepped through the scene one thin layer at a time (split-step Fourier beam propagation).
 2. **Air and glass at once.** Each layer takes one forward 2D FFT and two exact angular-spectrum propagators, one for air and one for glass, with no small-angle approximation. Each point of the field then keeps the result for the medium the light actually crossed there, read from the baked distance field. The two results differ by many radians per layer, so near a surface both are first shifted to the phase of the glass fraction crossed before they are blended; blending them directly would cancel the light.
 3. **Floor sweep.** The floor is tilted to the planes, so it is read as they sweep through it: every floor point takes its brightness from the two planes on either side of it, interpolated by depth. After the last glass the wave is in free space, and further planes are computed directly from one spectrum.
-4. **Colour and coherence.** Each propagation carries two wavelengths half the spectrum apart (one RGBA32F texel holds both), through a different point of the light's disc. Over passes this sweeps the spectrum, and the light's size washes out fringes the way partial coherence does in real light.
+4. **Surface losses.** Where the light enters or leaves glass, the Fresnel loss follows the angle it meets the surface at. That direction is read from how the wave's phase changes between neighbouring points, not from a traced ray. Light past the critical angle is stopped instead of leaking out at a grazing angle.
+5. **Colour and coherence.** Each propagation carries two wavelengths half the spectrum apart (one RGBA32F texel holds both), through a different point of the light's disc. Over passes this sweeps the spectrum, and the light's size washes out fringes the way partial coherence does in real light.
 
 Refraction, focusing, dispersion, interference and diffraction all come out of the wave equation; none is modelled separately.
 
 The building blocks are known numerical optics: split-step beam propagation is standard in fibre optics and electron microscopy, and blending per-medium propagators ("phase shift plus interpolation") comes from seismic imaging. What is specific to lightjs is the combination for real-time caustics: light-aligned layers swept across the floor, the phase-matched blend that copes with glass-to-air contrast, and both FFT axes plus the propagators and blend folded into log2(N) fragment passes per transform.
 
 - **Magnified wavelength.** Real light is far too short for the grid, so the wavelength is scaled up, by default to 2.5 grid cells at 555 nm (`waveScale` multiplies it; the demo's **Wavelength** slider). That is why diffraction shows at scene scale. The scale is the smallest that still holds light bent by up to about 60°.
+- **Colour.** Magnifying the wavelength also magnifies how differently each colour diffracts and interferes. Fringes that real light keeps far too fine to see would become visible bands of red, green and blue. So by default every colour diffracts at the 555 nm scale (`waveChroma: 1` uses the physical wavelengths). Light through glass still picks up a slightly different phase at each colour, which tints the fringes, so the map's colour, but not its brightness, is averaged over about three wavelengths (`waveColorBlur`). Fringes stay sharp and white, and the colour left is dispersion's smooth rainbows.
 - **Cost.** A propagation takes a thousand or more GPU passes. The frame budget spreads them over frames, so the first wave image appears within about a second and the map refines over the next several (`wavePasses` propagations, 48 by default).
 - **Accuracy.** Light crossing surfaces that face the light is handled well. Light grazing walls parallel to it is bent less than it should be. Light reflected inside the glass (total internal reflection) is lost rather than guided, so the wave engine shows less of the bright light piping along thick glass than photon tracing does.
 
@@ -130,6 +138,8 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 | `waveGrid` | `512` | Waves: field resolution per side (a power of two). `1024` is sharper and about 4× slower. |
 | `waveScale` | `1` | Waves: wavelength as a multiple of 2.5 grid cells at 555 nm. More means more diffraction. |
 | `wavelength` | `null` | Waves: or an explicit wavelength at 555 nm, in scene units. |
+| `waveColorBlur` | `3` | Waves: averages the caustics' colour, but not their brightness, over this many wavelengths; `0` turns it off. |
+| `waveChroma` | `0` | Waves: `0` diffracts every colour alike (white fringes, colour from dispersion); `1` uses physical wavelengths (coloured fringes). |
 | `waveLayer` | `0.08` | Waves: thickness of the propagation layers. |
 | `wavePasses` | `48` | Waves: propagations (two wavelengths each) before the map counts as converged. |
 | `waveBudget` | `'auto'` | Waves: GPU passes per frame, or `'auto'` to follow the frame budget. |

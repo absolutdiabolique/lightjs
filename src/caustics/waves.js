@@ -133,18 +133,52 @@ ${fftGLSL}
 ${sdfGLSL}
 uniform highp sampler2D uSrcA;
 uniform highp sampler2D uSrcG;
+uniform highp sampler2D uPrev;   // the field at the start of the layer (merge pass)
+uniform vec2 uIor;         // the glass's index at the two wavelengths
+uniform float uDx;         // grid spacing, scene units
 uniform int uMode;
 uniform vec3 uDir, uE1, uE2;   // the light and the plane's axes
 uniform float uW;          // depth (along the light) of the plane being written
 uniform vec2 uAbsorb;      // amplitude kept by light crossing the whole layer in glass
 uniform vec2 uDPhi;        // extra phase the bare light gains crossing the whole layer in glass
-uniform vec2 uFresT;       // amplitude transmitted at each glass surface
 uniform float uOccW;       // width of the glass edge ramp
 uniform float uEdge;       // width of the absorbing border, texels
 layout(location = 0) out vec4 oA;
 layout(location = 1) out vec4 oG;
 
 float occ(vec3 p) { return clamp(0.5 - sdCoarse(p) / uOccW, 0.0, 1.0); }
+// Amplitude a surface passes, for light along d (unit) meeting a surface of unit
+// normal nrm, going from index n1 into n2 (unpolarised Fresnel). 0 past the
+// critical angle: that light is totally reflected, which the wave can't follow.
+float fresnelT(vec3 d, vec3 nrm, float n1, float n2) {
+  float ci = min(abs(dot(d, nrm)), 1.0);
+  float st2 = (n1 / n2) * (n1 / n2) * (1.0 - ci * ci);
+  if (st2 >= 1.0) return 0.0;
+  float ct = sqrt(1.0 - st2);
+  float rs = (n1 * ci - n2 * ct) / (n1 * ci + n2 * ct), rp = (n2 * ci - n1 * ct) / (n2 * ci + n1 * ct);
+  return sqrt(max(1.0 - 0.5 * (rs * rs + rp * rp), 0.0));
+}
+// Local direction of the light in a medium of index m, from the phase gradient
+// kt of the field (relative to the bare light) along the plane's axes.
+vec3 localDir(vec2 kt, float k0, float m) {
+  float k = m * k0;
+  return (kt.x * uE1 + kt.y * uE2 + sqrt(max(k * k - dot(kt, kt), 0.0)) * uDir) / k;
+}
+vec2 cconj(vec2 a) { return vec2(a.x, -a.y); }
+// Amplitudes passed going into and out of the glass at one wavelength, from the
+// field c at this point and its neighbours (x and y, plus and minus) a grid step du away.
+vec2 surfaceT(vec2 c, vec2 xp, vec2 xm, vec2 yp, vec2 ym, float k0, float n, vec3 nrm, vec2 du) {
+  vec2 gx = cmul(xp, cconj(c)) + cmul(c, cconj(xm));
+  vec2 gy = cmul(yp, cconj(c)) + cmul(c, cconj(ym));
+  vec2 kt = vec2(atan(gx.y, gx.x) / du.x, atan(gy.y, gy.x) / du.y);
+  // kept above 0: pow(0, 0) is undefined in GLSL, and one NaN would spread through the whole FFT
+  return max(vec2(fresnelT(localDir(kt, k0, 1.0), nrm, 1.0, n), fresnelT(localDir(kt, k0, n), nrm, n, 1.0)), vec2(1e-4));
+}
+// Integral of the occupancy clamp(0.5 - s/W, 0, 1) over distances above s.
+float rightArea(float s) {
+  float h = 0.5 * uOccW;
+  return s >= h ? 0.0 : s <= -h ? -s : (h - s) * (h - s) / (2.0 * uOccW);
+}
 vec4 fetchA(ivec2 e) {
   vec4 v = texelFetch(uSrcA, e, 0);
   return uMode == 4 ? propagate2(v, vec2(1.0), freq(e)) : v;
@@ -164,14 +198,38 @@ void main() {
   vec2 uv = uPlane.xy + (vec2(j) + 0.5) / float(uN) * uPlane.zw;
   vec3 p = uv.x * uE1 + uv.y * uE2 + uW * uDir;
   vec3 back = -uDir * uDist;                     // up the light, across the layer
-  float prev = occ(p), f = 0.0, crossings = 0.0;
-  for (int i = 0; i < 4; i++) {
-    float o = occ(p + back * ((float(i) + 0.5) * 0.25));
-    f += 0.25 * o;
-    crossings += abs(o - prev);
-    prev = o;
+  // Glass fraction f of the light's path across the layer: the soft occupancy
+  // integrated exactly between samples of the distance (linear in between), so
+  // f and the phase it sets change smoothly across a sloping face instead of in
+  // steps. Also the surfaces entered and left across the layer (prev is the
+  // sample nearer the end, so prev - o > 0 where the light goes into glass).
+  float sPrev = sdCoarse(p), prev = occ(p), f = 0.0, enter = 0.0, leave = 0.0;
+  for (int i = 1; i <= 4; i++) {
+    float s = sdCoarse(p + back * (float(i) * 0.25));
+    float o = clamp(0.5 - s / uOccW, 0.0, 1.0);
+    f += 0.25 * (abs(s - sPrev) > 1e-5 * uOccW ? (rightArea(sPrev) - rightArea(s)) / (s - sPrev) : 0.5 * (o + prev));
+    enter += max(prev - o, 0.0);
+    leave += max(o - prev, 0.0);
+    sPrev = s; prev = o;
   }
-  crossings += abs(occ(p + back) - prev);
+  // Surface losses by the angle the light meets the surface at. The light's local
+  // direction is read off the phase gradient of the field entering the layer (a
+  // wave quantity: no ray is traced), the surface's normal off the distance field.
+  vec2 tEnter = vec2(1.0), tLeave = vec2(1.0);
+  if (enter + leave > 0.0) {
+    vec3 h = vec3(uDx, 0.0, 0.0);
+    vec3 nrm = normalize(vec3(sdCoarse(p + h.xyy) - sdCoarse(p - h.xyy), sdCoarse(p + h.yxy) - sdCoarse(p - h.yxy),
+                              sdCoarse(p + h.yyx) - sdCoarse(p - h.yyx)) + 1e-9);
+    ivec2 lo = ivec2(0), hi = ivec2(uN - 1);
+    vec4 c = texelFetch(uPrev, j, 0);
+    vec4 xp = texelFetch(uPrev, clamp(j + ivec2(1, 0), lo, hi), 0), xm = texelFetch(uPrev, clamp(j - ivec2(1, 0), lo, hi), 0);
+    vec4 yp = texelFetch(uPrev, clamp(j + ivec2(0, 1), lo, hi), 0), ym = texelFetch(uPrev, clamp(j - ivec2(0, 1), lo, hi), 0);
+    vec2 du = uPlane.zw / float(uN);
+    vec2 t1 = surfaceT(c.xy, xp.xy, xm.xy, yp.xy, ym.xy, uK0.x, uIor.x, nrm, du);
+    vec2 t2 = surfaceT(c.zw, xp.zw, xm.zw, yp.zw, ym.zw, uK0.y, uIor.y, nrm, du);
+    tEnter = vec2(t1.x, t2.x);
+    tLeave = vec2(t1.y, t2.y);
+  }
   // Near a surface the light crossed glass for part of the layer: the two fields
   // differ by up to uDPhi (many radians), so mixing them directly would cancel.
   // Each is first brought to the phase of a fraction f of glass, then they are
@@ -184,7 +242,7 @@ void main() {
     g = vec4(cmul(g.xy, vec2(cos(pg.x), sin(pg.x))), cmul(g.zw, vec2(cos(pg.y), sin(pg.y))));
     v = mix(v, g, w);
   }
-  v *= (pow(uAbsorb, vec2(f)) * pow(uFresT, vec2(crossings))).xxyy;
+  v *= (pow(uAbsorb, vec2(f)) * pow(tEnter, vec2(enter)) * pow(tLeave, vec2(leave))).xxyy;
   // absorbing border: scattered light that reaches the edge leaves instead of wrapping around
   vec2 d = min(vec2(j), vec2(uN - 1) - vec2(j));
   float edge = smoothstep(0.0, uEdge, min(d.x, d.y));
@@ -258,16 +316,19 @@ export class WaveOptics {
     this.inverse = new Program(gl, fullscreenVS, waveInverseFS);
     this.sweep = new Program(gl, fullscreenVS, waveSweepFS);
     // the field (ping-pong) and the two carried fields, air and glass (ping-pong)
-    this.tex = [0, 1, 2, 3, 4, 5].map(() => createTexture(gl, N, N));
+    // and a copy of the field at the start of each layer (ping-pong), for the light's local direction
+    this.tex = [0, 1, 2, 3, 4, 5, 6, 7].map(() => createTexture(gl, N, N));
     this.single = [createFramebuffer(gl, [this.tex[0]]), createFramebuffer(gl, [this.tex[1]])];
     this.dual = [createFramebuffer(gl, [this.tex[2], this.tex[3]]), createFramebuffer(gl, [this.tex[4], this.tex[5]])];
+    // the merge writes the field and its copy: merge[field buffer][copy buffer]
+    this.merge = [0, 1].map((s) => [0, 1].map((k) => createFramebuffer(gl, [this.tex[s], this.tex[6 + k]])));
     this.vao = gl.createVertexArray();
   }
 
   destroy() {
     const gl = this.gl;
     this.tex.forEach((t) => gl.deleteTexture(t));
-    [...this.single, ...this.dual].forEach((f) => gl.deleteFramebuffer(f));
+    [...this.single, ...this.dual, ...this.merge.flat()].forEach((f) => gl.deleteFramebuffer(f));
   }
 
   /**
@@ -282,7 +343,6 @@ export class WaveOptics {
     const gl = this.gl, N = this.N, L = this.L, F = this.forward, I = this.inverse, S = this.sweep;
     const { e1, e2 } = lightFrame(p.dir);
     const k0 = p.lambda.map((l) => (2 * Math.PI) / l);
-    const fresT = p.n.map((n) => Math.sqrt(1 - ((n - 1) / (n + 1)) ** 2));
     // the glass edge ramp: wide enough that the phase step one layer of glass
     // makes across it stays under 0.8 of the grid's frequency limit
     const dx = Math.max(p.plane[2], p.plane[3]) / N;
@@ -319,7 +379,9 @@ export class WaveOptics {
     // before the glass the field is the bare light: 1 at both wavelengths
     target(this.single[0]);
     gl.clearBufferfv(gl.COLOR, 0, [1, 0, 1, 0]);
-    let src = this.tex[0], si = 1, di = 0;
+    target(this.merge[1][0]);
+    gl.clearBufferfv(gl.COLOR, 1, [1, 0, 1, 0]);
+    let src = this.tex[0], si = 1, di = 0, ki = 0;
     const self = this;
     function* forward(dist) {
       for (let s = 1; s <= L; s++) {
@@ -345,12 +407,13 @@ export class WaveOptics {
         I.texture('uSrcG', g, 1);
         // bound on every pass: a sampler3D left on unit 0 would clash with uSrcA's 2D texture
         I.texture('uSdfTex', p.sdf().tex, 3, gl.TEXTURE_3D);
+        I.texture('uPrev', this.tex[6 + ki], 2);
         if (s === L) {
           { const sd = p.sdf(); for (const k of ['uSdfMin', 'uSdfMax', 'uSdfScale', 'uSdfOffset']) I.set(k, sd[k]); }
           I.set('uDir', p.dir); I.set('uE1', e1); I.set('uE2', e2); I.set('uW', ws[i]);
-          I.set('uAbsorb', absorb); I.set('uFresT', fresT); I.set('uOccW', occW); I.set('uEdge', Math.max(4, N / 24));
+          I.set('uAbsorb', absorb); I.set('uIor', p.n); I.set('uDx', dx); I.set('uOccW', occW); I.set('uEdge', Math.max(4, N / 24));
           I.set('uDPhi', k0.map((k, c) => k * (p.n[c] - 1) * dist));
-          target(this.single[si]); src = this.tex[si]; si = 1 - si;
+          target(this.merge[si][1 - ki]); src = this.tex[si]; si = 1 - si; ki = 1 - ki;
         } else {
           target(this.dual[di]); a = this.tex[2 + 2 * di]; g = this.tex[3 + 2 * di]; di = 1 - di;
         }

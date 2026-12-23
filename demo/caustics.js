@@ -1,4 +1,4 @@
-import { CausticRenderer, Drop, Sphere, Prism, Torus, RippleSlab, CutGlass, Glasses } from '../src/index.js';
+import { CausticRenderer, Drop, Sphere, RoundBox, Prism, Torus, RippleSlab, CutGlass, Goblet, GlassFruit, Glasses } from '../src/index.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -49,6 +49,23 @@ const presets = {
     prims: () => [new CutGlass({ center: [0, 0, 0], height: 2.6, radius: 1.0, flare: 1.12, cells: 22 })],
     camera: { target: [0, 0.95, 1.1], yaw: 6, pitch: 19, distance: 7.6, fov: 38 },
     light: [46, -12], dispersion: 4, spot: [0, 1.2, 5.5], aperture: 0.05, region: [-4, -3.5, 8, 9],
+  },
+  stilllife: {
+    // ten pieces of glass whose light crosses: a wine glass, the cut tumbler, a prism, a ring, two marbles, a cube and glass fruit
+    prims: () => [
+      new Goblet({ center: [-1.25, 0, -1.1], height: 3.0, bowlRadius: 0.82, bowlDepth: 1.0 }),
+      new CutGlass({ center: [1.3, 0, -1.25], height: 2.1, radius: 0.8, flare: 1.1, cells: 20 }),
+      new Prism({ center: [0.05, 0.3, 1.15], size: 0.6, length: 1.4, round: 0.02, rotation: [0, 64, 0] }),
+      new Torus({ center: [-2.35, 0.16, 0.5], radius: 0.48, tube: 0.16 }),
+      new Sphere({ center: [-1.2, 0.4, 2.0], radius: 0.4 }),
+      new Sphere({ center: [2.45, 0.28, 0.3], radius: 0.28 }),
+      new RoundBox({ center: [1.75, 0.32, 1.75], size: [0.64, 0.64, 0.64], round: 0.07, rotation: [0, 33, 0] }),
+      new GlassFruit({ kind: 'pear', center: [0.1, 0.6, -0.4], size: 0.48, rotation: [0, 40, 6] }),
+      new GlassFruit({ kind: 'apple', center: [-2.85, 0.5, -0.55], size: 0.56, rotation: [0, -30, 0] }),
+      new GlassFruit({ kind: 'apple', center: [0.55, 0.41, 2.35], size: 0.44, rotation: [28, 0, -68] }),
+    ],
+    camera: { target: [0, 0.75, 0.45], yaw: 3, pitch: 19, distance: 9.4, fov: 40 },
+    light: [34, -25], dispersion: 5, spot: [0, 1.4, 6], aperture: 0.045, region: [-6, -4.5, 12, 11],
   },
   torus: {
     prims: () => [

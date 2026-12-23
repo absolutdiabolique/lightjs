@@ -1,6 +1,6 @@
 // GLSL for the 3D spectral caustics renderer.
 
-export const MAX_PRIMS = 8;
+export const MAX_PRIMS = 12;
 
 // ---------------------------------------------------------------------------
 // Shared: scene signed distance field, normals, marching, Fresnel, spectrum.
@@ -96,6 +96,58 @@ float sdCutGlass(vec3 q, float H, vec4 B, vec4 C) {
   return max(outer, -cavity) * inversesqrt(1.0 + g * g);
 }
 
+// Stemmed wine glass, base at q.y = 0, rim at H: B = (bowl radius, bowl half
+// height, wall, stem radius), C = (foot radius, foot thickness, bowl centre
+// height, knop radius). The bowl is a thin shell of an ellipse turned about y.
+float sdGoblet(vec3 q, float H, vec4 B, vec4 C) {
+  vec2 p = vec2(length(q.xz), q.y);
+  vec2 ab = B.xy;
+  vec2 e = p - vec2(0.0, C.z);
+  float k0 = length(e / ab), k1 = length(e / (ab * ab));
+  float bowl = max(abs(k0 * (k0 - 1.0) / max(k1, 1e-6)) - 0.5 * B.z, p.y - H);
+  float stemTop = C.z - B.y + 0.5 * B.z;
+  vec2 sd = vec2(p.x - B.w, abs(p.y - 0.5 * (C.y + stemTop)) - 0.5 * (stemTop - C.y));
+  float stem = length(max(sd, 0.0)) + min(max(sd.x, sd.y), 0.0);
+  float knop = length(p - vec2(0.0, mix(C.y, stemTop, 0.38))) - C.w;
+  float rr = 0.45 * C.y;
+  vec2 fw = vec2(p.x - C.x, abs(p.y - 0.5 * C.y) - 0.5 * C.y) + rr;
+  float foot = length(max(fw, 0.0)) + min(max(fw.x, fw.y), 0.0) - rr;
+  float d = smin(smin(stem, knop, 0.14), foot, 0.18);
+  // the ellipse distance is approximate: scale for a safe bound
+  return smin(d, bowl, 0.14) * 0.8;
+}
+
+float sdCapsule(vec3 p, vec3 a, vec3 b, float r) {
+  vec3 pa = p - a, ba = b - a;
+  return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)) - r;
+}
+
+// Glass fruit around local y, centred on its body: A.w = size R, B = (kind:
+// 0 apple / 1 pear, dimple depth, lobe depth, stem length), all relative to R.
+float sdFruit(vec3 q, float R, vec4 B) {
+  float rho = length(q.xz);
+  float d, top;
+  if (B.x < 0.5) {
+    // apple: a slightly squat ball, fuller at the shoulders
+    d = (length(q / vec3(1.0, 0.9, 1.0)) - R) * 0.9 - 0.06 * R * smoothstep(-R, R, q.y);
+    top = 0.9 * R;
+  } else {
+    // pear: a round body blended into a smaller top
+    d = smin(length(q + vec3(0.0, 0.25 * R, 0.0)) - R, length(q - vec3(0.0, 0.95 * R, 0.0)) - 0.58 * R, 0.9 * R);
+    top = 1.53 * R;
+  }
+  // five soft lobes around the lower half
+  d -= B.z * R * sin(5.0 * atan(q.z, q.x)) * clamp(rho / R, 0.0, 1.0) * clamp(0.4 - q.y / R, 0.0, 1.0);
+  // dimples at both ends: the surface sinks near the axis
+  d += B.y * R * exp(-rho * rho / (0.09 * R * R));
+  // a curved stem rising out of the top dimple
+  float s = B.w * R;
+  vec3 a = vec3(0.0, top - 0.2 * R, 0.0), m = vec3(0.04 * R, top + 0.55 * s, 0.0), e = vec3(0.14 * R, top + s, 0.03 * R);
+  float stem = min(sdCapsule(q, a, m, 0.05 * R), sdCapsule(q, m, e, 0.042 * R));
+  // the lobes and dimples bend the field: scale for a safe bound
+  return smin(d, stem, 0.04 * R) * 0.7;
+}
+
 float primSDF(int i, vec3 p) {
   vec4 A = uPA[i], B = uPB[i], C = uPC[i];
   int type = int(uPR0[i].w + 0.5);
@@ -124,6 +176,10 @@ float primSDF(int i, vec3 p) {
     return length(t) - B.y;
   } else if (type == 6) {
     return sdCutGlass(q, A.w, B, C);
+  } else if (type == 7) {
+    return sdGoblet(q, A.w, B, C);
+  } else if (type == 8) {
+    return sdFruit(q, A.w, B);
   } else {
     float f = C.y, ph = C.z;
     vec2 w = q.xz;
@@ -431,6 +487,36 @@ out vec4 o;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   o = mix(texelFetch(uPrev, p, 0), texelFetch(uFrame, p, 0), uBlend);
+}`;
+
+// Wave mode: smooth the caustic map's colour but not its brightness. Pass 0
+// blurs along one axis; pass 1 blurs along the other and then rescales the
+// blurred colour to the original brightness at each texel, so fringes stay
+// sharp while the colour between them is averaged.
+export const chromaBlurFS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform sampler2D uOrig;
+uniform ivec2 uStep;
+uniform float uSigma;      // texels
+uniform int uPass;
+out vec4 o;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy), hi = textureSize(uSrc, 0) - 1;
+  int R = min(int(ceil(2.5 * uSigma)), 24);
+  vec4 acc = vec4(0.0);
+  float wsum = 0.0;
+  for (int i = -24; i <= 24; i++) {
+    if (i < -R || i > R) continue;
+    float w = exp(-float(i * i) / (2.0 * uSigma * uSigma));
+    acc += w * texelFetch(uSrc, clamp(p + i * uStep, ivec2(0), hi), 0);
+    wsum += w;
+  }
+  acc /= wsum;
+  if (uPass == 0) { o = acc; return; }
+  vec4 a = texelFetch(uOrig, p, 0);
+  float Y = dot(a.rgb, vec3(1.0 / 3.0)), Yb = dot(acc.rgb, vec3(1.0 / 3.0));
+  o = vec4(Yb > 1e-5 ? acc.rgb * (Y / Yb) : a.rgb, a.a);
 }`;
 
 // ---------------------------------------------------------------------------
