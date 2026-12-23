@@ -98,6 +98,12 @@ function apply() {
   r.grain = Number($('grain').value);
   r.renderScale = Number($('quality').value);
   r.targetFps = Number($('budget').value);
+  r.transport = $('engine').value;
+  r.waveScale = Number($('wave').value);
+  $('waveField').hidden = r.transport !== 'waves';
+  $('waveOut').textContent = r.waveScale === 1 ? 'auto' : `×${r.waveScale.toFixed(1)}`;
+  document.querySelector('.title div').firstChild.textContent = r.transport === 'waves'
+    ? 'spectral wave optics + path-traced glass · ' : 'spectral photon tracing + path-traced glass · ';
   $('dispOut').textContent = r.dispersionScale === 1 ? 'real' : r.dispersionScale === 0 ? 'off' : `×${r.dispersionScale}`;
   $('elevOut').textContent = `${r.lightElevation}°`;
   $('azimOut').textContent = `${baseAzimuth}°`;
@@ -155,8 +161,10 @@ r.onFrame = () => {
   const conv = r.animated ? 'live' : r.converged ? 'converged' : `${Math.floor(r.samples)} samples/px`;
   const fps = r.uncapped ? `${s.fps.toFixed(0)} fps (uncapped)` : `${s.fps.toFixed(0)} fps`;
   const sparse = s.divisor > 1 ? ` · tracing 1/${s.divisor * s.divisor} of pixels per frame` : '';
-  const sliced = s.slices > 1 && r.causticFrames < r.causticPasses ? ` · photon pass over ${s.slices} frames` : '';
-  $('stats').textContent = `${fps}${sparse}${sliced} · ${conv} · caustic passes ${r.causticFrames}`;
+  const waves = r.transport === 'waves';
+  const sliced = !waves && s.slices > 1 && r.causticFrames < r.causticPasses ? ` · photon pass over ${s.slices} frames` : '';
+  const light = waves ? `wave propagations ${r.causticFrames}/${r.wavePasses}` : `caustic passes ${r.causticFrames}`;
+  $('stats').textContent = `${fps}${sparse}${sliced} · ${conv} · ${light}`;
 };
 
 window.caustics = r;

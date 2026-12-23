@@ -10,6 +10,8 @@ Real-time spectral caustics in the browser, on the GPU (WebGL2, no build step, n
 
 Glass drops, orbs, a prism, rippled glass (pool light), a glass ring and a diamond-cut tumbler, path-traced with dispersive caustics. Drag to orbit; the image refines over a few seconds. Needs a browser with WebGL2 (any current desktop browser).
 
+The light reaching the floor can come from either of two engines (the demo's **Light engine** menu): **photon tracing** (rays, the default) or **wave optics** (no rays: the light is a wave pushed through the scene, so diffraction and interference appear on their own; see [Wave optics](#wave-optics-no-rays)).
+
 ## Use
 
 ```js
@@ -29,6 +31,7 @@ r.start();
   ```
   `cells` is the number of diamonds around; `depth` is the stud height as a fraction of a diamond's width; `wall` and `base` set the glass thickness.
 - **Glasses:** `BK7`, `FusedSilica`, `SF11`, `Water`, `Diamond` (real Sellmeier dispersion), or `dielectric(n)`.
+- **Light engine:** `r.transport = 'waves'` switches the floor's light from photon tracing to wave optics.
 
 ## How it works
 
@@ -44,6 +47,25 @@ r.start();
 5. **Post.** Bloom, lens chromatic aberration, ACES tone mapping, vignette and film grain.
 
 Both passes accumulate progressively. Caustics don't depend on the camera, so orbiting keeps them; only the camera image restarts.
+
+## Wave optics (no rays)
+
+[![The diamond-cut tumbler lit by the wave engine: a speckled rainbow lattice and diffraction fringes in its shadow](assets/waves.jpg)](https://absolutdiabolique.github.io/lightjs/demo/)
+
+With `transport: 'waves'`, step 1 above is replaced by a wave simulation. Nothing is traced: the key light is a wave field, and the floor's caustic map is its intensity where it meets the floor.
+
+1. **Layers across the light.** The field lives on planes perpendicular to the light, covering the glass's outline as the light sees it. It starts as 1 (the bare light) and is stepped through the scene one thin layer at a time (split-step Fourier beam propagation).
+2. **Air and glass at once.** Each layer takes one forward 2D FFT and two exact angular-spectrum propagators, one for air and one for glass, with no small-angle approximation. Each point of the field then keeps the result for the medium the light actually crossed there, read from the baked distance field. The two results differ by many radians per layer, so near a surface both are first shifted to the phase of the glass fraction crossed before they are blended; blending them directly would cancel the light.
+3. **Floor sweep.** The floor is tilted to the planes, so it is read as they sweep through it: every floor point takes its brightness from the two planes on either side of it, interpolated by depth. After the last glass the wave is in free space, and further planes are computed directly from one spectrum.
+4. **Colour and coherence.** Each propagation carries two wavelengths half the spectrum apart (one RGBA32F texel holds both), through a different point of the light's disc. Over passes this sweeps the spectrum, and the light's size washes out fringes the way partial coherence does in real light.
+
+Refraction, focusing, dispersion, interference and diffraction all come out of the wave equation; none is modelled separately.
+
+The building blocks are known numerical optics: split-step beam propagation is standard in fibre optics and electron microscopy, and blending per-medium propagators ("phase shift plus interpolation") comes from seismic imaging. What is specific to lightjs is the combination for real-time caustics: light-aligned layers swept across the floor, the phase-matched blend that copes with glass-to-air contrast, and both FFT axes plus the propagators and blend folded into log2(N) fragment passes per transform.
+
+- **Magnified wavelength.** Real light is far too short for the grid, so the wavelength is scaled up, by default to 2.5 grid cells at 555 nm (`waveScale` multiplies it; the demo's **Wavelength** slider). That is why diffraction shows at scene scale. The scale is the smallest that still holds light bent by up to about 60°.
+- **Cost.** A propagation takes a thousand or more GPU passes. The frame budget spreads them over frames, so the first wave image appears within about a second and the map refines over the next several (`wavePasses` propagations, 48 by default).
+- **Accuracy.** Light crossing surfaces that face the light is handled well. Light grazing walls parallel to it is bent less than it should be. Light reflected inside the glass (total internal reflection) is lost rather than guided, so the wave engine shows less of the bright light piping along thick glass than photon tracing does.
 
 ## Performance
 
@@ -72,6 +94,19 @@ Measured on a Mac mini (Apple M6) at 1920×1080, uncapped:
 
 With motion turned on, drops run at 136 fps and rippled glass at 128 fps.
 
+With the wave engine (`transport: 'waves'`), same machine and resolution:
+
+| Scene | Still | Orbiting | Light animated |
+| --- | --- | --- | --- |
+| Drops | 124 fps | 139 fps | 123 fps |
+| Orbs | 133 fps | 140 fps | 128 fps |
+| Prism | 128 fps | 133 fps | 110 fps |
+| Rippled glass | 116 fps | 168 fps | 127 fps |
+| Ring | 159 fps | 139 fps | 125 fps |
+| Diamond-cut tumbler | 137 fps | 141 fps | 125 fps |
+
+These are while the wave map is still refining; once it has converged the light work stops.
+
 A browser draws at most once per display refresh, so on a 60 Hz screen the demo shows 60 fps. To see the real frame rate, tick **Uncapped frame rate (benchmark)** in the demo, which renders back to back.
 
 ### Options
@@ -91,6 +126,13 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 | `sdfVoxels` | `8e6` | Voxel budget of the baked distance field. |
 | `renderScale` | `1` | Internal resolution relative to the canvas. |
 | `photonGrid` | `448` | Photon rays per side of the light grid. |
+| `transport` | `'photons'` | How the key light reaches the floor: `'photons'` (ray traced) or `'waves'` (wave optics, no rays). |
+| `waveGrid` | `512` | Waves: field resolution per side (a power of two). `1024` is sharper and about 4× slower. |
+| `waveScale` | `1` | Waves: wavelength as a multiple of 2.5 grid cells at 555 nm. More means more diffraction. |
+| `wavelength` | `null` | Waves: or an explicit wavelength at 555 nm, in scene units. |
+| `waveLayer` | `0.08` | Waves: thickness of the propagation layers. |
+| `wavePasses` | `48` | Waves: propagations (two wavelengths each) before the map counts as converged. |
+| `waveBudget` | `'auto'` | Waves: GPU passes per frame, or `'auto'` to follow the frame budget. |
 
 `stats.fps`, `stats.divisor` and `stats.slices` report the frame rate and the current quality level.
 
@@ -102,7 +144,7 @@ Serve the folder and open the demo:
 python3 -m http.server 8173
 ```
 
-Then open `http://localhost:8173/demo/`. `npm test` checks the glass catalogue (n_d, Abbe numbers) and the colour matching functions.
+Then open `http://localhost:8173/demo/`. `npm test` checks the glass catalogue (n_d, Abbe numbers), the colour matching functions and the wave engine's frame and FFT indexing.
 
 ## Limits
 
@@ -110,6 +152,7 @@ Then open `http://localhost:8173/demo/`. `npm test` checks the glass catalogue (
 - Glass doesn't receive caustics from other glass, and light the glass sends upward is lost.
 - `dispersionScale` can exaggerate dispersion for visibility. The demo labels it whenever it isn't at the real value.
 - WebGL2 with `EXT_color_buffer_float` is required, which every current desktop browser supports.
+- The wave engine's wavelength is magnified (see [Wave optics](#wave-optics-no-rays)), and the camera pass still traces rays to draw the glass itself: only the light reaching the floor is computed as a wave.
 
 ## Layout
 
@@ -119,9 +162,10 @@ src/
   caustics/
     CausticRenderer.js  renderer
     glsl.js             its GLSL
+    waves.js            wave-optics light engine (FFT beam propagation)
     primitives.js       glass shapes
   materials.js color.js gl.js
 demo/   index.html (the demo) · caustics.js
-test/   materials.test.js (node --test)
-assets/ preview image for this README
+test/   materials.test.js · waves.test.js (node --test)
+assets/ preview images for this README
 ```

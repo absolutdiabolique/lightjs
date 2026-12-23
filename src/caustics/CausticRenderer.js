@@ -5,6 +5,7 @@ import {
   MAX_PRIMS, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, renderFS, resolveFS, bakeFS,
   brightFS, blurFS, compositeFS,
 } from './glsl.js';
+import { WaveOptics, lightFrame } from './waves.js';
 
 const DEG = Math.PI / 180;
 const LAMBDA_MIN = 390, LAMBDA_MAX = 700;
@@ -80,6 +81,8 @@ function blockOrder(d) {
  *     the floor with intensity = source area / landed area, so caustics come
  *     out sharp instead of speckled. Passes are pipelined: each frame traces a
  *     slice of one pass and splats the same share of the previous one.
+ *     With transport: 'waves' this pass is replaced by wave optics (waves.js):
+ *     the light is propagated as a wave by FFT beam propagation, no rays.
  *  2. Camera pass: a spectral path tracer (one wavelength per sample, walking
  *     the spectrum by the golden ratio) renders the glass with depth of field.
  *     The floor is a matte base under a rough clear coat: lit by the caustic
@@ -128,6 +131,14 @@ export class CausticRenderer {
       uncapped: false,         // render back-to-back instead of once per display refresh (benchmarking)
       traceDivisor: 'auto',    // or 1..5: trace one pixel per n x n block per frame
       photonSlices: 'auto',    // or 1..8: frames one photon pass is spread over
+      transport: 'photons',    // how the key light reaches the floor: 'photons' (ray traced) or 'waves' (wave optics, no rays)
+      waveGrid: 512,           // waves: field resolution (power of two)
+      waveScale: 1,            // waves: wavelength, as a multiple of 2.5 grid cells at 555 nm (more = more diffraction)
+      wavelength: null,        // waves: or an explicit wavelength at 555 nm, scene units
+      waveLayer: 0.08,         // waves: thickness of the propagation layers, scene units
+      waveMargin: 0.15,        // waves: margin of the field around the glass's outline, fraction of its size
+      wavePasses: 48,          // waves: propagations (two wavelengths each) until converged
+      waveBudget: 'auto',      // waves: GPU passes per frame, or 'auto' (follows the frame budget)
       exposure: 1,
       bloom: 0.5,
       chromatic: 1,
@@ -296,7 +307,7 @@ export class CausticRenderer {
 
   /** True once both the caustics and the image have fully converged (frames then only re-run post). */
   get converged() {
-    return !this.animated && this.causticFrames >= this.causticPasses && this.samples >= this.maxSamples;
+    return !this.animated && this.causticFrames >= this._causticTarget() && this.samples >= this.maxSamples;
   }
 
   /** Render one frame: refine caustics and the image, then post-process. */
@@ -317,10 +328,10 @@ export class CausticRenderer {
       this._viewSig = viewSig;
       this._resetView();
     }
-    const photons = this.animated || this.causticFrames < this.causticPasses;
+    const light = this.animated || this.causticFrames < this._causticTarget();
     const camera = this.animated || this.samples < this.maxSamples;
     this._plan();
-    if (photons) this._photonStep();
+    if (light) this.transport === 'waves' ? this._waveStep() : this._photonStep();
     if (camera) this._renderPass();
     this._post(time);
     this._frameNo++;
@@ -331,6 +342,7 @@ export class CausticRenderer {
     this.causticFrames = 0;
     this._slice = 0;
     this._prevPass = null;
+    this._waveGen = null;
     this._resetView();
     // a new scene may be much cheaper or dearer: restart the budget near the fine end
     // (a heavy scene steps up within a few frames)
@@ -347,6 +359,8 @@ export class CausticRenderer {
     this.samples = 0;
     this._viewFrames = 0;
   }
+
+  _causticTarget() { return this.transport === 'waves' ? this.wavePasses : this.causticPasses; }
 
   /** This frame's trace divisor and photon slicing (frame-budget level, or fixed overrides). */
   _plan() {
@@ -493,6 +507,7 @@ export class CausticRenderer {
       this.primitives.map((p) => p.encode()), this.glass.id, this.dispersionScale, this.absorption, this.glassTint, this.smooth,
       this.lightElevation, this.lightAzimuth, this.lightIntensity, this.lightColor, this.lightSize, this.spot, this.region,
       this.floorTone, this.floorGloss, this.floorRoughness, this.ambient, this.indirect,
+      this.transport, this.waveGrid, this.waveScale, this.wavelength, this.waveLayer,
     ]);
   }
 
@@ -583,6 +598,10 @@ export class CausticRenderer {
 
     const voxel = Math.max(...step);
     this.sdfInfo = { dims, voxel, box };
+    this._sdfU = {
+      uSdfMin: box.slice(0, 3), uSdfMax: box.slice(3),
+      uSdfScale: dims.map((n, i) => (n - 1) / (size[i] * n)), uSdfOffset: dims.map((n) => 0.5 / n),
+    };
     for (const P of [this.programs.photonTrace, this.programs.render]) {
       P.use();
       P.set('uSdfMin', box.slice(0, 3));
@@ -615,6 +634,7 @@ export class CausticRenderer {
         rgb: spectrumRGB(nm).map((v, i) => v / this._cwNorm[i]),
         jitter: [Math.random(), Math.random()],
         hits: this._hcur,
+        region: [...this.region],
       };
     }
     const S = this._slices, slice = this._slice;
@@ -673,11 +693,17 @@ export class CausticRenderer {
       gl.disable(gl.BLEND);
     }
     if (band < bands - 1) return;
+    this._accumulateCaustics(pass.region);
+  }
 
+  /** Blend the finished pass in causticFrame into the running caustic map. */
+  _accumulateCaustics(region) {
+    const gl = this.gl, C = this.causticResolution;
     const A = this.programs.accumulate;
     A.use();
     gl.bindVertexArray(this.emptyVao);
     const n = this.causticFrames;
+    this._mapRegion = region;
     // when animated, average over ~8 passes so the single-wavelength passes blend to white
     const blend = this.animated ? Math.max(1 / (n + 1), 0.12) : 1 / (n + 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticAccFb[1 - this._ccur]);
@@ -688,6 +714,109 @@ export class CausticRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this._ccur = 1 - this._ccur;
     this.causticFrames++;
+  }
+
+  /**
+   * The wave field's plane across light direction d: the glass's outline as the
+   * light sees it (its bounding box projected along d) plus a margin for light it
+   * bends outward, and the depth range of the glass along d.
+   */
+  _wavePlane(d, extra = 0) {
+    const b = this.sdfInfo.box, { e1, e2 } = lightFrame(d);
+    let u0 = Infinity, v0 = Infinity, u1 = -Infinity, v1 = -Infinity, w0 = Infinity, w1 = -Infinity;
+    for (const x of [b[0], b[3]]) for (const y of [Math.max(0, b[1]), b[4]]) for (const z of [b[2], b[5]]) {
+      const u = x * e1[0] + y * e1[1] + z * e1[2], v = x * e2[0] + y * e2[1] + z * e2[2], w = x * d[0] + y * d[1] + z * d[2];
+      u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
+      w0 = Math.min(w0, w); w1 = Math.max(w1, w);
+    }
+    const m = this.waveMargin * Math.max(u1 - u0, v1 - v0) + 0.3 + extra;
+    return { plane: [u0 - m, v0 - m, u1 - u0 + 2 * m, v1 - v0 + 2 * m], w0, w1, e1, e2 };
+  }
+
+  /** Floor points (x, z) whose position across light d falls in the plane rectangle: their bounding box and depth range. */
+  _waveFloor(d, plane, e1, e2) {
+    const det = e1[0] * e2[2] - e1[2] * e2[0];
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity, w0 = Infinity, w1 = -Infinity;
+    for (const u of [plane[0], plane[0] + plane[2]]) for (const v of [plane[1], plane[1] + plane[3]]) {
+      const x = (u * e2[2] - v * e1[2]) / det, z = (e1[0] * v - e2[0] * u) / det;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z);
+      const w = x * d[0] + z * d[2];
+      w0 = Math.min(w0, w); w1 = Math.max(w1, w);
+    }
+    return { region: [x0, z0, x1 - x0, z1 - z0], w0, w1 };
+  }
+
+  /**
+   * Floor region of the caustic map in wave mode (fixed for the scene): what the
+   * field can reach from any point of the light's disc. Outside it the floor gets
+   * the bare light.
+   */
+  _waveRegion() {
+    const d = this.lightDir, b = this.sdfInfo.box;
+    const jitter = Math.tan((this.lightSize / 2) * DEG) * Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]);
+    const P = this._wavePlane(d, jitter);
+    return this._waveFloor(d, P.plane, P.e1, P.e2).region;
+  }
+
+  /** Effective wavelength at 555 nm, scene units. */
+  get waveLength555() {
+    if (this.wavelength) return this.wavelength;
+    const r = this._wavePlane(this.lightDir).plane;
+    // 2.5 cells: the grid then holds light bent up to ~60 degrees at every wavelength
+    return 2.5 * this.waveScale * (Math.max(r[2], r[3]) / this.waveGrid);
+  }
+
+  /** Set up the next wave propagation: two wavelengths half the spectrum apart, a point of the light's disc. */
+  _startWavePass() {
+    const k = this.causticFrames;
+    const u = (0.5 + k * 0.6180339887) % 1;
+    const half = (LAMBDA_MAX - LAMBDA_MIN) / 2;
+    const nms = [LAMBDA_MIN + half * u, LAMBDA_MIN + half * (u + 1)];
+    const dir = this._lightDirSample(k);
+    const P = this._wavePlane(dir);
+    const floor = this._waveRegion();
+    this._waveRegionUsed = floor;
+    // glass layers across the glass's depth; free-space planes on to the far end of the floor region
+    const M = Math.min(160, Math.max(4, Math.ceil((P.w1 - P.w0) / this.waveLayer)));
+    const layers = new Array(M).fill((P.w1 - P.w0) / M);
+    const fl = this._waveFloor(dir, P.plane, P.e1, P.e2);
+    // free-space planes: the light's pattern changes more slowly far from the glass, so
+    // their spacing grows with the distance (one layer near it, 15% of the distance far away)
+    const free = [];
+    for (let w = P.w1; w < fl.w1 && free.length < 64;) {
+      w = Math.min(fl.w1, w + Math.max(this.waveLayer, 0.15 * (w - P.w1)));
+      free.push(w);
+    }
+    const l555 = this.waveLength555;
+    const [w1, w2] = nms.map((nm) => spectrumRGB(nm).map((v, i) => v / this._cwNorm[i]));
+    this._waveInfo = { layers: M, free: free.length, plane: P.plane, floor };
+    return this._waves.propagate({
+      dir, plane: P.plane, wStart: P.w0, layers, free, floor,
+      lambda: nms.map((nm) => (l555 * nm) / 555),
+      n: nms.map((nm) => this.effectiveIndex(nm)),
+      absorb: nms.map((nm) => this.absorptionAt(nm)),
+      w1, w2,
+      sdf: () => ({ tex: this.sdfTex, ...this._sdfU }),
+      out: this.causticFrameFb, outSize: this.causticResolution,
+    });
+  }
+
+  /** One frame of wave work: a bounded number of GPU passes of the current propagation. */
+  _waveStep() {
+    if (!this._waves || this._waves.N !== this.waveGrid) {
+      this._waves?.destroy();
+      this._waves = new WaveOptics(this.gl, this.waveGrid);
+      this._waveGen = null;
+    }
+    // the frame budget's photon slicing (1..8) scales the wave work per frame
+    let budget = this.waveBudget === 'auto' ? Math.ceil(192 / this._slices) : Math.max(1, Math.round(this.waveBudget));
+    while (budget-- > 0) {
+      this._waveGen ??= this._startWavePass();
+      if (this._waveGen.next().done) {
+        this._waveGen = null;
+        this._accumulateCaustics(this._waveRegionUsed);
+      }
+    }
   }
 
   /** Trace one pixel per divisor x divisor block, then resolve into the accumulation. */
@@ -708,7 +837,7 @@ export class CausticRenderer {
     P.texture('uCaustic', this.causticAcc[this._ccur], 0);
     P.texture('uSdfTex', this.sdfTex, 3, gl.TEXTURE_3D);
     P.set('uCausticSize', [this.causticResolution, this.causticResolution]);
-    P.set('uRegion', this.region);
+    P.set('uRegion', this._mapRegion ?? this.region);
     P.set('uRes', [this._rw, this._rh]);
     P.set('uDiv', D);
     P.set('uOffset', offset);

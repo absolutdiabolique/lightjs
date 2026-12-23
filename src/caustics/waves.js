@@ -1,0 +1,386 @@
+import { Program, createTexture, createFramebuffer } from '../gl.js';
+
+// ---------------------------------------------------------------------------
+// Wave-optics light transport: no rays.
+//
+// Instead of tracing photons, the key light is treated as a wave and pushed
+// through the scene in thin layers across its own direction, the split-step
+// Fourier beam propagation that fibre-optics and electron-microscopy
+// simulations use, extended here into a real-time light-transport engine:
+//
+//   * The field lives on planes perpendicular to the light, over the glass's
+//     outline as the light sees it. It starts as 1 (the bare light) and two
+//     wavelengths travel together in one RGBA32F texel.
+//   * Each layer is crossed twice from one forward FFT: with air's and with
+//     glass's exact angular-spectrum propagator (non-paraxial, any angle). Each
+//     point then keeps the field of the medium the light crossed there, read
+//     from the baked distance field. This is phase-shift-plus-interpolation from
+//     seismic imaging; because glass differs from air by many radians per
+//     layer, both fields are first brought to the phase of the glass fraction
+//     actually crossed, so the cross-fade near a surface never cancels.
+//   * The floor is tilted to the planes, so it is read as the planes sweep
+//     through it: each floor point takes its intensity from the two planes on
+//     either side of its depth (linear in depth). Past the last glass the wave
+//     is in free space, and planes come straight from one spectrum.
+//   * Refraction, focusing, dispersion, interference and diffraction all come
+//     out of the wave equation; nothing is traced or modelled per effect.
+//
+// The wavelength is magnified (by default to 2.5 grid cells at 555 nm), so
+// diffraction is visible at scene scale. The light's finite size (passes
+// jitter its direction over its disc) washes fringes out as partial spatial
+// coherence does. The 2D FFT does both axes' butterflies in one pass
+// (vector-radix 2x2 Stockham, log2(N) passes per transform), and the
+// propagators and the merge are folded into the last pass of each transform.
+// ---------------------------------------------------------------------------
+
+const sdfGLSL = /* glsl */ `
+uniform highp sampler3D uSdfTex;
+uniform vec3 uSdfMin, uSdfMax, uSdfScale, uSdfOffset;
+float sdCoarse(vec3 p) {
+  vec3 c = clamp(p, uSdfMin, uSdfMax);
+  float d = texture(uSdfTex, (c - uSdfMin) * uSdfScale + uSdfOffset).r;
+  float o = length(p - c);
+  return o > 0.0 ? max(o, d - o) : d;
+}`;
+
+const fullscreenVS = /* glsl */ `#version 300 es
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// Shared by the FFT passes: the 2D butterfly (both axes' stages at once) and
+// the angular-spectrum propagator.
+const fftGLSL = /* glsl */ `
+uniform int uN;
+uniform int uNs;           // butterfly span of this pass (2, 4, ..., N)
+uniform float uSign;       // -1 forward, +1 inverse
+uniform vec4 uPlane;       // plane rectangle: min u, min v, size u, size v
+uniform vec2 uK0;          // wavenumbers of the two wavelengths in air (scene units)
+uniform float uDist;       // propagator: distance along the light
+const float TAU = 6.283185307179586;
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+vec4 cmul2(vec4 a, vec2 t) { return vec4(cmul(a.xy, t), cmul(a.zw, t)); }
+struct Bfly { ivec2 e; vec2 tx, tz; int H; };
+Bfly bfly(ivec2 j) {
+  int h = uNs / 2;
+  vec2 ang = uSign * TAU * vec2(j % uNs) / float(uNs);
+  return Bfly((j / uNs) * h + j % h, vec2(cos(ang.x), sin(ang.x)), vec2(cos(ang.y), sin(ang.y)), uN / 2);
+}
+vec4 butterfly(highp sampler2D s, Bfly b) {
+  return texelFetch(s, b.e, 0)
+       + cmul2(texelFetch(s, b.e + ivec2(b.H, 0), 0), b.tx)
+       + cmul2(texelFetch(s, b.e + ivec2(0, b.H), 0), b.tz)
+       + cmul2(texelFetch(s, b.e + ivec2(b.H, b.H), 0), cmul(b.tx, b.tz));
+}
+// spatial frequency of spectrum texel j (natural order)
+vec2 freq(ivec2 j) {
+  vec2 f = vec2(j);
+  f -= float(uN) * step(float(uN / 2), f);
+  return TAU * f / uPlane.zw;
+}
+// Propagator over uDist in a medium of index n, relative to the bare light in air.
+vec2 propagator(float k0, float n, vec2 kap) {
+  float kz2 = n * n * k0 * k0 - dot(kap, kap);
+  if (kz2 <= 0.0) return exp(-uDist * sqrt(-kz2)) * vec2(cos(uDist * k0), -sin(uDist * k0));
+  // kz - k0, written to keep its precision when it is small
+  float ph = uDist * ((n * n - 1.0) * k0 * k0 - dot(kap, kap)) / (sqrt(kz2) + k0);
+  return vec2(cos(ph), sin(ph));
+}
+vec4 propagate2(vec4 v, vec2 n, vec2 kap) {
+  return vec4(cmul(v.xy, propagator(uK0.x, n.x, kap)), cmul(v.zw, propagator(uK0.y, n.y, kap)));
+}`;
+
+// Forward FFT pass. Mode 1 (the last pass) also applies the two propagators:
+// output 0 the field carried through air, output 1 through glass.
+const waveForwardFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+${fftGLSL}
+uniform highp sampler2D uSrc;
+uniform int uMode;
+uniform vec2 uN1;          // refractive index of the glass at the two wavelengths
+layout(location = 0) out vec4 oAir;
+layout(location = 1) out vec4 oGlass;
+void main() {
+  ivec2 j = ivec2(gl_FragCoord.xy);
+  vec4 v = butterfly(uSrc, bfly(j));
+  if (uMode == 1) {
+    vec2 f = vec2(j);
+    f -= float(uN) * step(float(uN / 2), f);
+    // fade the top of the band (round, so the cut leaves no square ringing):
+    // what the glass edges push past it would alias
+    float taper = 1.0 - smoothstep(0.85, 1.0, length(f) / float(uN / 2));
+    v *= taper / float(uN * uN);                 // and the inverse transform's 1/N^2
+    vec2 kap = freq(j);
+    oAir = propagate2(v, vec2(1.0), kap);
+    oGlass = propagate2(v, uN1, kap);
+  } else {
+    oAir = v;
+    oGlass = v;
+  }
+}`;
+
+// Inverse FFT pass. Mode 0: both fields. Mode 2 (last pass of a glass layer):
+// merge them per point by the glass the light crossed there, with absorption,
+// surface losses and an absorbing border. Mode 3: the air field alone, and
+// mode 4 the same with the air propagator applied to what it reads (the first
+// pass of a free-space plane, made straight from the last glass plane's spectrum).
+const waveInverseFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+${fftGLSL}
+${sdfGLSL}
+uniform highp sampler2D uSrcA;
+uniform highp sampler2D uSrcG;
+uniform int uMode;
+uniform vec3 uDir, uE1, uE2;   // the light and the plane's axes
+uniform float uW;          // depth (along the light) of the plane being written
+uniform vec2 uAbsorb;      // amplitude kept by light crossing the whole layer in glass
+uniform vec2 uDPhi;        // extra phase the bare light gains crossing the whole layer in glass
+uniform vec2 uFresT;       // amplitude transmitted at each glass surface
+uniform float uOccW;       // width of the glass edge ramp
+uniform float uEdge;       // width of the absorbing border, texels
+layout(location = 0) out vec4 oA;
+layout(location = 1) out vec4 oG;
+
+float occ(vec3 p) { return clamp(0.5 - sdCoarse(p) / uOccW, 0.0, 1.0); }
+vec4 fetchA(ivec2 e) {
+  vec4 v = texelFetch(uSrcA, e, 0);
+  return uMode == 4 ? propagate2(v, vec2(1.0), freq(e)) : v;
+}
+
+void main() {
+  ivec2 j = ivec2(gl_FragCoord.xy);
+  Bfly b = bfly(j);
+  if (uMode >= 3) {
+    oA = fetchA(b.e) + cmul2(fetchA(b.e + ivec2(b.H, 0)), b.tx) + cmul2(fetchA(b.e + ivec2(0, b.H)), b.tz)
+       + cmul2(fetchA(b.e + ivec2(b.H, b.H)), cmul(b.tx, b.tz));
+    oG = oA;
+    return;
+  }
+  vec4 a = butterfly(uSrcA, b);
+  if (uMode != 2) { oA = a; oG = butterfly(uSrcG, b); return; }
+  vec2 uv = uPlane.xy + (vec2(j) + 0.5) / float(uN) * uPlane.zw;
+  vec3 p = uv.x * uE1 + uv.y * uE2 + uW * uDir;
+  vec3 back = -uDir * uDist;                     // up the light, across the layer
+  float prev = occ(p), f = 0.0, crossings = 0.0;
+  for (int i = 0; i < 4; i++) {
+    float o = occ(p + back * ((float(i) + 0.5) * 0.25));
+    f += 0.25 * o;
+    crossings += abs(o - prev);
+    prev = o;
+  }
+  crossings += abs(occ(p + back) - prev);
+  // Near a surface the light crossed glass for part of the layer: the two fields
+  // differ by up to uDPhi (many radians), so mixing them directly would cancel.
+  // Each is first brought to the phase of a fraction f of glass, then they are
+  // cross-faded.
+  float w = smoothstep(0.25, 0.75, f);
+  vec2 pa = f * uDPhi, pg = (f - 1.0) * uDPhi;
+  vec4 v = vec4(cmul(a.xy, vec2(cos(pa.x), sin(pa.x))), cmul(a.zw, vec2(cos(pa.y), sin(pa.y))));
+  if (w > 0.0) {
+    vec4 g = butterfly(uSrcG, b);
+    g = vec4(cmul(g.xy, vec2(cos(pg.x), sin(pg.x))), cmul(g.zw, vec2(cos(pg.y), sin(pg.y))));
+    v = mix(v, g, w);
+  }
+  v *= (pow(uAbsorb, vec2(f)) * pow(uFresT, vec2(crossings))).xxyy;
+  // absorbing border: scattered light that reaches the edge leaves instead of wrapping around
+  vec2 d = min(vec2(j), vec2(uN - 1) - vec2(j));
+  float edge = smoothstep(0.0, uEdge, min(d.x, d.y));
+  const vec4 one = vec4(1.0, 0.0, 1.0, 0.0);
+  oA = one + (v - one) * edge;
+  oG = oA;
+}`;
+
+// Floor sweep: adds one plane's share of the floor's light. A floor point takes
+// its intensity from the planes on either side of its depth, linearly; points
+// before the first plane or past the last take it from that plane. Coloured by
+// the two wavelengths; light whose intensity is the same at both is written
+// white, so undispersed light carries no colour noise.
+const waveSweepFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D uSrc;
+uniform int uN;
+uniform vec4 uPlane;
+uniform vec3 uDir, uE1, uE2;
+uniform vec4 uFloor;       // floor region of the map: min x, min z, size x, size z
+uniform vec2 uOutSize;
+uniform vec3 uWs;          // depths of the previous, this and the next plane (+-1e9 at the ends)
+uniform vec3 uW1, uW2;     // colour weights of the two wavelengths
+out vec4 o;
+vec2 I(ivec2 j) {
+  vec4 v = texelFetch(uSrc, clamp(j, ivec2(0), ivec2(uN - 1)), 0);
+  return vec2(dot(v.xy, v.xy), dot(v.zw, v.zw));
+}
+void main() {
+  vec2 xz = uFloor.xy + gl_FragCoord.xy / uOutSize * uFloor.zw;
+  vec3 P = vec3(xz.x, 0.0, xz.y);
+  float w = dot(P, uDir);
+  float k = w <= uWs.y ? (w - uWs.x) / (uWs.y - uWs.x) : (uWs.z - w) / (uWs.z - uWs.y);
+  k = clamp(k, 0.0, 1.0);
+  if (k <= 0.0) discard;
+  vec2 uv = (vec2(dot(P, uE1), dot(P, uE2)) - uPlane.xy) / uPlane.zw;
+  vec2 v = vec2(1.0);                            // outside the field: the bare light
+  if (all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+    vec2 p = uv * float(uN) - 0.5;
+    ivec2 i = ivec2(floor(p));
+    vec2 f = fract(p);
+    v = mix(mix(I(i), I(i + ivec2(1, 0)), f.x), mix(I(i + ivec2(0, 1)), I(i + ivec2(1, 1)), f.x), f.y);
+    v = min(v, vec2(250.0));
+  }
+  vec3 c = 0.5 * (v.x * uW1 + v.y * uW2) + (1.0 - 0.5 * (uW1 + uW2)) * min(v.x, v.y);
+  o = vec4(c * k, 1.0);
+}`;
+
+/** Axes of the planes across a light direction: e1 horizontal, e2 completing the frame. */
+export function lightFrame(dir) {
+  let e1 = [-dir[2], 0, dir[0]];
+  const l = Math.hypot(e1[0], e1[2]);
+  e1 = l < 1e-4 ? [1, 0, 0] : [e1[0] / l, 0, e1[2] / l];
+  const e2 = [e1[1] * dir[2] - e1[2] * dir[1], e1[2] * dir[0] - e1[0] * dir[2], e1[0] * dir[1] - e1[1] * dir[0]];
+  return { e1, e2 };
+}
+
+/**
+ * Computes caustic maps by wave propagation. Driven by CausticRenderer: the
+ * generator from propagate() issues one GPU pass per step, so a propagation is
+ * spread over frames like the photon passes.
+ */
+export class WaveOptics {
+  constructor(gl, N) {
+    this.gl = gl;
+    this.N = N;
+    this.L = Math.round(Math.log2(N));
+    if (1 << this.L !== N) throw new Error('lightjs: waveGrid must be a power of two');
+    this.forward = new Program(gl, fullscreenVS, waveForwardFS);
+    this.inverse = new Program(gl, fullscreenVS, waveInverseFS);
+    this.sweep = new Program(gl, fullscreenVS, waveSweepFS);
+    // the field (ping-pong) and the two carried fields, air and glass (ping-pong)
+    this.tex = [0, 1, 2, 3, 4, 5].map(() => createTexture(gl, N, N));
+    this.single = [createFramebuffer(gl, [this.tex[0]]), createFramebuffer(gl, [this.tex[1]])];
+    this.dual = [createFramebuffer(gl, [this.tex[2], this.tex[3]]), createFramebuffer(gl, [this.tex[4], this.tex[5]])];
+    this.vao = gl.createVertexArray();
+  }
+
+  destroy() {
+    const gl = this.gl;
+    this.tex.forEach((t) => gl.deleteTexture(t));
+    [...this.single, ...this.dual].forEach((f) => gl.deleteFramebuffer(f));
+  }
+
+  /**
+   * Generator of one propagation: yields after every GPU pass and finishes with
+   * the floor's caustic map in `out` (a framebuffer of outSize).
+   *   p = { dir, plane: [u0, v0, su, sv], wStart, layers (glass layer thicknesses),
+   *         free (depths of the free-space planes after them), floor: [x0, z0, sx, sz],
+   *         lambda: [l1, l2] scene units, n: [n1, n2], absorb: [a1, a2], w1, w2, out, outSize,
+   *         sdf: () => the current distance texture and its uniforms (re-baked while animated) }
+   */
+  *propagate(p) {
+    const gl = this.gl, N = this.N, L = this.L, F = this.forward, I = this.inverse, S = this.sweep;
+    const { e1, e2 } = lightFrame(p.dir);
+    const k0 = p.lambda.map((l) => (2 * Math.PI) / l);
+    const fresT = p.n.map((n) => Math.sqrt(1 - ((n - 1) / (n + 1)) ** 2));
+    // the glass edge ramp: wide enough that the phase step one layer of glass
+    // makes across it stays under 0.8 of the grid's frequency limit
+    const dx = Math.max(p.plane[2], p.plane[3]) / N;
+    const thick = Math.max(...p.layers);
+    const occW = Math.max(1.5 * dx, (Math.max(...k0.map((k, i) => k * (p.n[i] - 1))) * thick * dx) / (0.8 * Math.PI));
+    // depths of every plane written, for the floor sweep
+    const ws = [];
+    let w = p.wStart;
+    for (const t of p.layers) ws.push((w += t));
+    ws.push(...p.free);
+
+    const target = (fb, view = N) => { gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.viewport(0, 0, view, view); };
+    const common = (P) => {
+      gl.bindVertexArray(this.vao);
+      P.use();
+      P.set('uN', N); P.set('uPlane', p.plane); P.set('uK0', k0);
+    };
+    const sweep = (tex, i) => {
+      common(S);
+      S.texture('uSrc', tex, 0);
+      S.set('uDir', p.dir); S.set('uE1', e1); S.set('uE2', e2);
+      S.set('uFloor', p.floor); S.set('uOutSize', [p.outSize, p.outSize]);
+      S.set('uWs', [i > 0 ? ws[i - 1] : -1e9, ws[i], i < ws.length - 1 ? ws[i + 1] : 1e9]);
+      S.set('uW1', p.w1); S.set('uW2', p.w2);
+      target(p.out, p.outSize);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.disable(gl.BLEND);
+    };
+
+    target(p.out, p.outSize);
+    gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
+    // before the glass the field is the bare light: 1 at both wavelengths
+    target(this.single[0]);
+    gl.clearBufferfv(gl.COLOR, 0, [1, 0, 1, 0]);
+    let src = this.tex[0], si = 1, di = 0;
+    const self = this;
+    function* forward(dist) {
+      for (let s = 1; s <= L; s++) {
+        common(F);
+        F.set('uNs', 1 << s); F.set('uSign', -1); F.set('uMode', s === L ? 1 : 0); F.set('uN1', p.n); F.set('uDist', dist);
+        F.texture('uSrc', src, 0);
+        if (s < L) { target(self.single[si]); src = self.tex[si]; si = 1 - si; } else target(self.dual[di]);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        yield;
+      }
+    }
+
+    for (let i = 0; i < p.layers.length; i++) {
+      const dist = p.layers[i];
+      yield* forward(dist);
+      let a = this.tex[2 + 2 * di], g = this.tex[3 + 2 * di];
+      di = 1 - di;
+      const absorb = p.absorb.map((al) => Math.exp(-0.5 * al * dist));
+      for (let s = 1; s <= L; s++) {
+        common(I);
+        I.set('uNs', 1 << s); I.set('uSign', 1); I.set('uMode', s === L ? 2 : 0); I.set('uDist', dist);
+        I.texture('uSrcA', a, 0);
+        I.texture('uSrcG', g, 1);
+        // bound on every pass: a sampler3D left on unit 0 would clash with uSrcA's 2D texture
+        I.texture('uSdfTex', p.sdf().tex, 3, gl.TEXTURE_3D);
+        if (s === L) {
+          { const sd = p.sdf(); for (const k of ['uSdfMin', 'uSdfMax', 'uSdfScale', 'uSdfOffset']) I.set(k, sd[k]); }
+          I.set('uDir', p.dir); I.set('uE1', e1); I.set('uE2', e2); I.set('uW', ws[i]);
+          I.set('uAbsorb', absorb); I.set('uFresT', fresT); I.set('uOccW', occW); I.set('uEdge', Math.max(4, N / 24));
+          I.set('uDPhi', k0.map((k, c) => k * (p.n[c] - 1) * dist));
+          target(this.single[si]); src = this.tex[si]; si = 1 - si;
+        } else {
+          target(this.dual[di]); a = this.tex[2 + 2 * di]; g = this.tex[3 + 2 * di]; di = 1 - di;
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        yield;
+      }
+      sweep(src, i);
+      yield;
+    }
+
+    if (!p.free.length) return;
+    // free space after the glass: one spectrum, then each plane straight from it
+    yield* forward(0);
+    // kept for every free plane; their transforms ping-pong in the single-field buffers
+    const spectrum = this.tex[2 + 2 * di];
+    const wLast = ws[p.layers.length - 1];
+    for (let f = 0; f < p.free.length; f++) {
+      let a = spectrum;
+      for (let s = 1; s <= L; s++) {
+        common(I);
+        I.set('uNs', 1 << s); I.set('uSign', 1); I.set('uMode', s === 1 ? 4 : 3); I.set('uDist', p.free[f] - wLast);
+        I.texture('uSrcA', a, 0);
+        I.texture('uSrcG', a, 1);
+        I.texture('uSdfTex', p.sdf().tex, 3, gl.TEXTURE_3D);
+        target(this.single[si]); a = src = this.tex[si]; si = 1 - si;
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        yield;
+      }
+      sweep(src, p.layers.length + f);
+      yield;
+    }
+  }
+}
