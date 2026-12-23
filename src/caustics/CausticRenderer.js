@@ -2,7 +2,7 @@ import { createContext, Program, createTexture, createFramebuffer } from '../gl.
 import { cieXYZ, xyzToLinearSRGB } from '../color.js';
 import { BK7 } from '../materials.js';
 import {
-  MAX_PRIMS, MAX_GLASSES, photonTraceFS, photonVS, photonFS, fullscreenVS, accumulateFS, chromaBlurFS, denoiseFS, denoiseDownFS, denoiseUpFS, renderFS, resolveFS, bakeFS,
+  MAX_PRIMS, MAX_GLASSES, PHOTON_TILE, photonTraceFS, photonVS, photonFS, photonTilesFS, photonBaseFS, fullscreenVS, accumulateFS, chromaBlurFS, denoiseFS, denoiseDownFS, denoiseUpFS, renderFS, resolveFS, bakeFS, bakeMaskFS,
   brightFS, blurFS, compositeFS,
 } from './glsl.js';
 import { WaveOptics, lightFrame } from './waves.js';
@@ -12,7 +12,7 @@ const LAMBDA_MIN = 390, LAMBDA_MAX = 700;
 const MAX_DIVISOR = 5;
 // Quality levels of the frame budget: [trace divisor, photon slices]. Higher
 // levels trace fewer pixels and spread photon passes over more frames.
-const LEVELS = [[1, 1], [1, 2], [2, 2], [2, 4], [3, 4], [3, 8], [4, 8], [5, 8]];
+const LEVELS = [[1, 1], [1, 2], [2, 2], [2, 3], [2, 4], [3, 4], [3, 6], [4, 6], [4, 8], [5, 8]];
 
 /** Clamped linear-sRGB response of a wavelength (matches spectrumRGB in GLSL). */
 function spectrumRGB(nm) {
@@ -110,6 +110,18 @@ const sub = (a, b) => a.map((v, i) => v - b[i]);
 const norm = (a) => { const l = Math.hypot(...a); return a.map((v) => v / l); };
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
+const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+/** A multiplier coprime with n near the golden section of n, and its inverse modulo n (a shuffle of 0..n-1). */
+function shuffle(n) {
+  if (n <= 2) return [1, 1];
+  let p = Math.max(1, Math.round(n * 0.6180339887));
+  while (gcd(p, n) !== 1) p++;
+  // inverse by the extended Euclidean algorithm
+  let [r0, r1, t0, t1] = [n, p % n, 0, 1];
+  while (r1) { const q = Math.floor(r0 / r1); [r0, r1] = [r1, r0 - q * r1]; [t0, t1] = [t1, t0 - q * t1]; }
+  return [p % n, ((t0 % n) + n) % n];
+}
+
 /** Visit order of the pixels of a d x d block: spreads consecutive frames apart. */
 function blockOrder(d) {
   const cells = [];
@@ -172,6 +184,7 @@ export class CausticRenderer {
       region: [-8, -6, 16, 16],
       causticResolution: 1024,
       photonGrid: 448,
+      maxSpread: 4096,         // photon triangles spread over more than this times their area are dropped (~0.01% of the light)
       causticPasses: 360,
       renderScale: 1,
       maxSamples: 4096,
@@ -238,6 +251,8 @@ export class CausticRenderer {
     this.programs = {
       photonTrace: new Program(gl, fullscreenVS, photonTraceFS),
       photon: new Program(gl, photonVS, photonFS),
+      photonTiles: new Program(gl, fullscreenVS, photonTilesFS),
+      photonBase: new Program(gl, fullscreenVS, photonBaseFS),
       accumulate: new Program(gl, fullscreenVS, accumulateFS),
       chromaBlur: new Program(gl, fullscreenVS, chromaBlurFS),
       denoise: new Program(gl, fullscreenVS, denoiseFS),
@@ -246,6 +261,7 @@ export class CausticRenderer {
       render: new Program(gl, fullscreenVS, renderFS),
       resolve: new Program(gl, fullscreenVS, resolveFS),
       bake: new Program(gl, fullscreenVS, bakeFS),
+      bakeMask: new Program(gl, fullscreenVS, bakeMaskFS),
       bright: new Program(gl, fullscreenVS, brightFS),
       blur: new Program(gl, fullscreenVS, blurFS),
       composite: new Program(gl, fullscreenVS, compositeFS),
@@ -438,6 +454,8 @@ export class CausticRenderer {
   _resetView() {
     this.samples = 0;
     this._viewFrames = 0;
+    this._covered = false;
+    this._blockStep = 0;
   }
 
   _causticTarget() { return this.transport === 'waves' ? this.wavePasses : this.causticPasses; }
@@ -480,7 +498,7 @@ export class CausticRenderer {
     let recent = 0;
     for (let i = h.length - n; i < h.length; i++) recent += h[i] / n;
     const top = LEVELS.length - 1;
-    if (recent > target * (this.uncapped ? 1.05 : 1.2) && this._level < top) {
+    if (recent > target * (this.uncapped ? 1.05 : 1.1) && this._level < top) {
       if (this._probing && this._sinceChange < 60) this._probeWait = Math.min(1800, this._probeWait * 2);
       const steps = Math.max(1, Math.min(3, Math.ceil(Math.log2(recent / target))));
       this._setLevel(Math.min(top, this._level + steps));
@@ -519,33 +537,17 @@ export class CausticRenderer {
     this._dts.length = 0;
   }
 
+  /** The photon mesh is drawn instanced per tile, without buffers (see photonVS). */
   _buildMesh() {
-    const gl = this.gl;
-    const N = this.photonGrid;
-    const idx = new Uint32Array((N - 1) * (N - 1) * 6);
-    let k = 0;
-    for (let j = 0; j < N - 1; j++) {
-      for (let i = 0; i < N - 1; i++) {
-        const a = j * N + i, b = a + 1, c = a + N, d = c + 1;
-        idx[k++] = a; idx[k++] = b; idx[k++] = c;
-        idx[k++] = b; idx[k++] = d; idx[k++] = c;
-      }
-    }
-    this.meshVao = gl.createVertexArray();
-    gl.bindVertexArray(this.meshVao);
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
-    gl.bindVertexArray(null);
-    this.meshCount = idx.length;
+    this.meshVao ??= this.gl.createVertexArray();
+    this.meshCount = PHOTON_TILE * PHOTON_TILE * 6;
   }
 
   /** Caustic map or photon grid resized (e.g. a new detail level): new targets, caustics restart. */
   _rebuildCausticTargets() {
     const gl = this.gl;
-    for (const t of [this.causticFrame, ...this.causticAcc, ...this.causticChroma, ...this.photonHits]) gl.deleteTexture(t);
-    for (const fb of [this.causticFrameFb, ...this.causticAccFb, ...this.causticChromaFb, ...this.photonHitsFb]) gl.deleteFramebuffer(fb);
-    if (this.photonGrid !== this._builtGrid) this._buildMesh();
+    for (const t of [this.causticFrame, ...this.causticAcc, ...this.causticChroma, ...this.photonHits, this.photonTiles]) gl.deleteTexture(t);
+    for (const fb of [this.causticFrameFb, ...this.causticAccFb, ...this.causticChromaFb, ...this.photonHitsFb, this.photonTilesFb]) gl.deleteFramebuffer(fb);
     this._buildCausticTargets();
     this.reset();
   }
@@ -563,9 +565,16 @@ export class CausticRenderer {
     this.causticChroma = [createTexture(gl, C, C), createTexture(gl, C, C)];
     this.causticChromaFb = this.causticChroma.map((t) => createFramebuffer(gl, [t]));
     const N = this.photonGrid;
-    // two hit buffers: one pass is traced while the previous one is splatted
-    this.photonHits = [createTexture(gl, N, N), createTexture(gl, N, N)];
+    // two hit buffers: one pass is traced while the previous one is splatted; whole 8 x 8
+    // blocks, shuffled (see hitsGLSL)
+    const B = Math.ceil(N / 8), [hp, hpi] = shuffle(B);
+    this._hitU = { uHitBlocks: [B, B], uHitPerm: [hp, hp], uHitPermInv: [hpi, hpi] };
+    this._hitSize = B * 8;
+    this.photonHits = [createTexture(gl, B * 8, B * 8), createTexture(gl, B * 8, B * 8)];
     this.photonHitsFb = this.photonHits.map((t) => createFramebuffer(gl, [t]));
+    this._tiles = Math.ceil((N - 1) / PHOTON_TILE);
+    this.photonTiles = createTexture(gl, this._tiles, this._tiles, { internalFormat: gl.R8, format: gl.RED, type: gl.UNSIGNED_BYTE });
+    this.photonTilesFb = createFramebuffer(gl, [this.photonTiles]);
     this._hcur = 0;
   }
 
@@ -585,7 +594,8 @@ export class CausticRenderer {
     }
     this.viewAcc = [createTexture(gl, rw, rh), createTexture(gl, rw, rh)];
     this.viewAccFb = this.viewAcc.map((t) => createFramebuffer(gl, [t]));
-    this.sampleTex = createTexture(gl, rw, rh, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT });
+    // whole 8 x 8 tiles: tiled tracing fills them all (see _renderPass)
+    this.sampleTex = createTexture(gl, Math.ceil(rw / 8) * 8, Math.ceil(rh / 8) * 8, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT });
     this.denoiseTex = [createTexture(gl, rw, rh, { internalFormat: gl.RGBA16F, type: gl.HALF_FLOAT })];
     this.denoiseFb = this.denoiseTex.map((t) => createFramebuffer(gl, [t]));
     this._lw = Math.ceil(rw / 2); this._lh = Math.ceil(rh / 2);
@@ -635,7 +645,7 @@ export class CausticRenderer {
     const table = new Float32Array(32 * MAX_GLASSES);
     slots.forEach((g, k) => { for (let i = 0; i < 32; i++) table[32 * k + i] = this.effectiveIndex(380 + (340 * i) / 31, g); });
     this._top = Math.max(1, ...enc.map((e) => e.bound[1] + e.bound[3])) + 0.5;
-    for (const P of [this.programs.photonTrace, this.programs.render, this.programs.bake]) {
+    for (const P of [this.programs.photonTrace, this.programs.render, this.programs.bake, this.programs.bakeMask]) {
       P.use();
       for (const [k, v] of Object.entries(U)) P.set(k, v);
       P.set('uPrimCount', enc.length);
@@ -693,15 +703,53 @@ export class CausticRenderer {
         [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) {
         gl.texParameteri(gl.TEXTURE_3D, k, v);
       }
+      // primitives that can matter per brick of 4 x 4 x 4 voxels
+      this._bricks = dims.map((n) => Math.max(1, Math.ceil((n - 1) / 4)));
+      if (this.maskTex) gl.deleteTexture(this.maskTex);
+      this.maskTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_3D, this.maskTex);
+      gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R16UI, ...this._bricks);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
+        [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) {
+        gl.texParameteri(gl.TEXTURE_3D, k, v);
+      }
       this._sdfKey = key;
       this._bakeFb ??= gl.createFramebuffer();
+    }
+    const brick = step.map((h) => 4 * h);
+    const brickInv = brick.map((b) => 1 / b);
+    gl.bindVertexArray(this.emptyVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this._bakeFb);
+    {
+      const M = this.programs.bakeMask;
+      M.use();
+      M.set('uBakeMin', box.slice(0, 3));
+      M.set('uBrick', brick);
+      // a primitive further than this beyond the nearest at a brick's centre cannot be the
+      // nearest anywhere in it (distance bounds change by at most the half diagonal h
+      // between the centre and any point): 2h with 20% to spare, the blend width, a voxel
+      const hb = 0.5 * Math.hypot(...brick);
+      M.set('uMaskMargin', 2.4 * hb + this.smooth + Math.max(...step));
+      gl.viewport(0, 0, this._bricks[0], this._bricks[1]);
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, null, 0, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      for (let z = 0; z < this._bricks[2]; z++) {
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.maskTex, 0, z);
+        M.set('uSlice', z);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+    }
+    for (const P of [this.programs.photonTrace, this.programs.render, this.programs.bake]) {
+      P.use();
+      P.set('uSdfMin', box.slice(0, 3));
+      P.set('uSdfMax', box.slice(3));
+      P.set('uBrickInv', brickInv);
+      P.texture('uMaskTex', this.maskTex, 6, gl.TEXTURE_3D);
     }
     const B = this.programs.bake;
     B.use();
     B.set('uBakeMin', box.slice(0, 3));
     B.set('uBakeStep', step);
-    gl.bindVertexArray(this.emptyVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._bakeFb);
     gl.viewport(0, 0, dims[0], dims[1]);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     for (let z = 0; z < dims[2]; z++) {
@@ -758,8 +806,8 @@ export class CausticRenderer {
         region: [...this.region],
       };
     }
-    const S = this._slices, slice = this._slice;
-    const y0 = Math.floor((N * slice) / S), y1 = Math.floor((N * (slice + 1)) / S);
+    const S = this._slices, slice = this._slice, NT = this._hitSize;
+    const y0 = Math.floor((NT * slice) / S), y1 = Math.floor((NT * (slice + 1)) / S);
 
     // 1. trace this slice of photons in a fragment pass (each photon once, coherent)
     T.use();
@@ -771,13 +819,15 @@ export class CausticRenderer {
     T.set('uIorS', this._pass.iors);
     T.set('uLambda', this._pass.nm);
     T.texture('uMatTex', this.matTex, 5, gl.TEXTURE_3D);
+    T.texture('uMaskTex', this.maskTex, 6, gl.TEXTURE_3D);
     T.set('uAbsorbL', this._pass.absorb);
     T.set('uJitter', this._pass.jitter);
     gl.bindVertexArray(this.emptyVao);
+    for (const [k, v] of Object.entries(this._hitU)) T.set(k, v);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.photonHitsFb[this._pass.hits]);
-    gl.viewport(0, 0, N, N);
+    gl.viewport(0, 0, NT, NT);
     gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(0, y0, N, y1 - y0);
+    gl.scissor(0, y0, NT, y1 - y0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
 
@@ -793,26 +843,44 @@ export class CausticRenderer {
   /** Rasterise band `band` of `bands` of a traced pass's photon mesh; accumulate after the last. */
   _splatBand(pass, band, bands) {
     const gl = this.gl;
-    const P = this.programs.photon, C = this.causticResolution, N = this.photonGrid;
-    const rows = N - 1, perRow = rows * 6;
-    const r0 = Math.floor((rows * band) / bands), r1 = Math.floor((rows * (band + 1)) / bands);
+    const P = this.programs.photon, C = this.causticResolution, N = this.photonGrid, TN = this._tiles;
+    const r0 = Math.floor((TN * band) / bands), r1 = Math.floor((TN * (band + 1)) / bands);
+    if (band === 0) {
+      // which tiles touched glass; the rest is bare light, filled in at once
+      gl.bindVertexArray(this.emptyVao);
+      const F = this.programs.photonTiles.use();
+      F.texture('uHits', this.photonHits[pass.hits], 0);
+      F.set('uGridN', N);
+      for (const [k, v] of Object.entries(this._hitU)) F.set(k, v);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.photonTilesFb);
+      gl.viewport(0, 0, TN, TN);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const B = this.programs.photonBase.use();
+      B.texture('uTiles', this.photonTiles, 1);
+      B.set('uGridN', N);
+      B.set('uJitter', pass.jitter);
+      B.set('uMapSize', [C, C]);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticFrameFb);
+      gl.viewport(0, 0, C, C);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
     P.use();
     P.texture('uHits', this.photonHits[pass.hits], 0);
+    P.texture('uTiles', this.photonTiles, 1);
     P.set('uGridN', N);
+    for (const [k, v] of Object.entries(this._hitU)) P.set(k, v);
+    P.set('uTileRow0', r0);
     P.set('uRegion', this.region);
     P.set('uJitter', pass.jitter);
     P.set('uColor', pass.rgb);
+    P.set('uMaxSpread', this.maxSpread);
     gl.bindVertexArray(this.meshVao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.causticFrameFb);
     gl.viewport(0, 0, C, C);
-    if (band === 0) {
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
     if (r1 > r0) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE);
-      gl.drawElements(gl.TRIANGLES, (r1 - r0) * perRow, gl.UNSIGNED_INT, r0 * perRow * 4);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, this.meshCount, (r1 - r0) * TN);
       gl.disable(gl.BLEND);
     }
     if (band < bands - 1) return;
@@ -996,8 +1064,16 @@ export class CausticRenderer {
     const D = this._divisor;
     this._order ??= blockOrder(D);
     const offset = this._order[this._blockStep % this._order.length];
+    // a full round of block offsets gives every pixel a sample; after that, contiguous
+    // 8 x 8 tiles are traced instead of scattered pixels (alike paths run together on the GPU:
+    // about twice as fast per sample at 1/9 of the pixels)
+    if (this._blockStep >= D * D) this._covered = true;
     this._blockStep++;
-    const sw = Math.ceil(this._rw / D), sh = Math.ceil(this._rh / D);
+    const tiled = this._covered || D === 1;
+    const groups = [Math.ceil(this._rw / (8 * D)), Math.ceil(this._rh / (8 * D))];
+    const sx = shuffle(groups[0]), sy = shuffle(groups[1]);
+    const sw = tiled ? groups[0] * 8 : Math.ceil(this._rw / D);
+    const sh = tiled ? groups[1] * 8 : Math.ceil(this._rh / D);
 
     const P = this.programs.render;
     const cam = this.cameraBasis();
@@ -1008,12 +1084,16 @@ export class CausticRenderer {
     P.texture('uCaustic', this._causticView ?? this.causticAcc[this._ccur], 0);
     P.texture('uSdfTex', this.sdfTex, 3, gl.TEXTURE_3D);
     P.texture('uMatTex', this.matTex, 5, gl.TEXTURE_3D);
+    P.texture('uMaskTex', this.maskTex, 6, gl.TEXTURE_3D);
     P.set('uMaxBounces', Math.max(2, Math.round(this.maxBounces)));
     P.set('uCausticSize', [this.causticResolution, this.causticResolution]);
     P.set('uRegion', this._mapRegion ?? this.region);
     P.set('uRes', [this._rw, this._rh]);
     P.set('uDiv', D);
     P.set('uOffset', offset);
+    P.set('uTiled', tiled);
+    P.set('uGroups', groups);
+    P.set('uPerm', [sx[0], sy[0]]);
     P.set('uFrame', this._frameNo + 1);
     P.set('uCamPos', cam.pos);
     P.set('uCamRight', cam.right);
@@ -1052,6 +1132,9 @@ export class CausticRenderer {
     R.texture('uSample', this.sampleTex, 1);
     R.set('uDiv', D);
     R.set('uOffset', offset);
+    R.set('uTiled', tiled);
+    R.set('uGroups', groups);
+    R.set('uPermInv', [sx[1], sy[1]]);
     R.set('uSampleSize', [sw, sh]);
     R.set('uReset', this._viewFrames === 0);
     // when animated, keep the same response per second however sparse the tracing is

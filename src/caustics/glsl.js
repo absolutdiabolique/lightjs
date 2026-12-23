@@ -27,6 +27,12 @@ uniform vec4 uNTable[${8 * MAX_GLASSES}];     // refractive index, 380..720 nm: 
 // per voxel): the tracers look up the glass they enter here.
 uniform highp usampler3D uMatTex;
 
+// Which primitives can matter where: a bit mask per brick of 4 x 4 x 4 voxels of the
+// primitives that may be the nearest (or blend into it) anywhere in the brick. The
+// exact field only evaluates those, usually one or two of up to MAX_PRIMS.
+uniform highp usampler3D uMaskTex;
+uniform vec3 uBrickInv;         // 1 / brick size (world)
+
 // Baked copy of sdScene in a 3D texture: marching takes big steps with one
 // texture fetch, and only switches to the exact field within uSdfBand of a
 // surface (and for normals), so surfaces and refraction stay exact.
@@ -283,10 +289,22 @@ float primSDF(int i, vec3 p) {
   }
 }
 
+uint maskAt(vec3 p) {
+  if (any(lessThan(p, uSdfMin)) || any(greaterThan(p, uSdfMax))) return 0xFFFFu;
+  ivec3 b = clamp(ivec3((p - uSdfMin) * uBrickInv), ivec3(0), textureSize(uMaskTex, 0) - 1);
+  return texelFetch(uMaskTex, b, 0).r;
+}
+
 float sdScene(vec3 p) {
+  // visit only the primitives the brick allows, lowest first: one loop turn per set bit
+  // (a loop over every slot that skips the rest costs ~30% more here)
+  uint m = maskAt(p) & ((1u << uint(uPrimCount)) - 1u);
   float d = 1e5;
-  for (int i = 0; i < MAX_PRIMS; i++) {
-    if (i >= uPrimCount) break;
+  for (int k = 0; k < MAX_PRIMS; k++) {
+    if (m == 0u) break;
+    uint low = m & (~m + 1u);
+    m ^= low;
+    int i = int(log2(float(low)) + 0.5);
     vec3 qb = abs(p - uPBoxC[i].xyz) - uPBoxE[i].xyz;
     float db = length(max(qb, 0.0));
     float di = db > max(d, 0.0) + 0.3 ? db : primSDF(i, p);
@@ -450,6 +468,17 @@ vec3 spectrumRGB(float nm) {
 // are rasterised into the caustic map with intensity = source area / landed
 // area, which gives sharp, noise-free caustics.
 // ---------------------------------------------------------------------------
+// Photon hits are stored in 8 x 8 blocks shuffled over the texture (x and y each by a
+// multiplier coprime with the number of blocks): the trace pass's screen tiles then mix
+// photons that cross glass (slow) with ones that miss it (fast), which keeps every GPU core
+// busy. hitTexel gives the texel holding grid photon ij.
+const hitsGLSL = /* glsl */ `
+uniform ivec2 uHitBlocks;     // blocks across and down
+uniform ivec2 uHitPerm;       // texel block -> photon block multipliers
+uniform ivec2 uHitPermInv;    // their inverses
+ivec2 hitTexel(ivec2 ij) { return ((ij >> 3) * uHitPermInv) % uHitBlocks * 8 + (ij & 7); }
+`;
+
 export const photonTraceFS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
@@ -463,9 +492,11 @@ uniform float uIorS[${MAX_GLASSES}];  // index of each glass slot at this pass's
 uniform float uAbsorbL;    // absorption coefficient of clear glass at this pass's wavelength
 uniform float uLambda;     // this pass's wavelength, nm
 out vec4 oHit;             // landed x, landed z, energy, path code
-
+${hitsGLSL}
 void main() {
-  ivec2 ij = ivec2(gl_FragCoord.xy);
+  ivec2 f = ivec2(gl_FragCoord.xy);
+  ivec2 ij = ((f >> 3) * uHitPerm) % uHitBlocks * 8 + (f & 7);   // the photon this texel holds
+  if (ij.x >= uGridN || ij.y >= uGridN) { oHit = vec4(0.0, 0.0, 0.0, 999.0); return; }
   vec2 uv = (vec2(ij) + uJitter) / float(uGridN - 1);
   vec2 fp = uRegion.xy + uv * uRegion.zw;
   vec3 rd = uLightDir;
@@ -522,48 +553,107 @@ void main() {
 
 // Mesh pass: one vertex per traced photon; triangles of the photon grid are
 // rasterised into the caustic map with intensity = source area / landed area.
+// The grid is drawn in tiles of PHOTON_TILE x PHOTON_TILE cells, one instance each,
+// without an index buffer: each vertex fetches its whole triangle, so a triangle that
+// would only waste the rasteriser is dropped before it reaches it (all three vertices
+// collapse to one point). Dropped: tiles where no photon touched glass (their light lands
+// where it started, unchanged, and photonBaseFS fills it in); triangles whose corners
+// took different paths (they straddle a silhouette); triangles with no energy; and
+// triangles spread over more than uMaxSpread times their area (light leaving glass near
+// grazing: it lands across the whole floor, ~100 layers deep, at a negligible intensity).
+export const PHOTON_TILE = 16;
 export const photonVS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
+#define T ${PHOTON_TILE}
 uniform highp sampler2D uHits;
+uniform highp sampler2D uTiles;   // r > 0: some photon of the tile touched glass
 uniform int uGridN;
+uniform int uTileRow0;            // first tile row of this band
 uniform vec2 uJitter;
 uniform vec4 uRegion;
-out vec2 vOld;
-out vec2 vNew;
+uniform float uMaxSpread;
+flat out float vI;
 out float vEnergy;
-out float vCode;
+flat out float vCode;
+${hitsGLSL}
+const ivec2 CORNER[6] = ivec2[6](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 0), ivec2(1, 1), ivec2(0, 1));
 void main() {
-  ivec2 ij = ivec2(gl_VertexID % uGridN, gl_VertexID / uGridN);
-  vec4 h = texelFetch(uHits, ij, 0);
-  vec2 uv = (vec2(ij) + uJitter) / float(uGridN - 1);
-  vOld = uRegion.xy + uv * uRegion.zw;
-  vNew = h.xy;
-  vEnergy = h.z;
-  vCode = h.w;
-  gl_Position = vec4((h.xy - uRegion.xy) / uRegion.zw * 2.0 - 1.0, 0.0, 1.0);
+  gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);   // dropped unless drawn below
+  vI = 0.0; vEnergy = 0.0; vCode = 0.0;
+  int tn = textureSize(uTiles, 0).x;
+  int tile = gl_InstanceID + uTileRow0 * tn;
+  ivec2 t = ivec2(tile % tn, tile / tn);
+  if (texelFetch(uTiles, t, 0).r == 0.0) return;
+  int tri = gl_VertexID / 3, k = gl_VertexID - 3 * tri;
+  int cell = tri >> 1, h = 3 * (tri & 1);
+  ivec2 c = t * T + ivec2(cell % T, cell / T);
+  if (c.x >= uGridN - 1 || c.y >= uGridN - 1) return;
+  vec4 a = texelFetch(uHits, hitTexel(c + CORNER[h]), 0);
+  vec4 b = texelFetch(uHits, hitTexel(c + CORNER[h + 1]), 0);
+  vec4 d = texelFetch(uHits, hitTexel(c + CORNER[h + 2]), 0);
+  if (a.w != b.w || a.w != d.w || max(a.z, max(b.z, d.z)) <= 0.0) return;
+  vec2 e1 = b.xy - a.xy, e2 = d.xy - a.xy;
+  float newA = abs(e1.x * e2.y - e1.y * e2.x);
+  float oldA = uRegion.z * uRegion.w / float((uGridN - 1) * (uGridN - 1));   // twice a triangle's area, like newA
+  if (newA > uMaxSpread * oldA) return;
+  vec4 v = k == 0 ? a : k == 1 ? b : d;
+  vI = min(oldA / max(newA, 1e-14), 250.0);
+  vEnergy = v.z;
+  vCode = v.w;
+  gl_Position = vec4((v.xy - uRegion.xy) / uRegion.zw * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
 export const photonFS = /* glsl */ `#version 300 es
 precision highp float;
-in vec2 vOld;
-in vec2 vNew;
+flat in float vI;
 in float vEnergy;
-in float vCode;
+flat in float vCode;
 uniform vec3 uColor;
 out vec4 oColor;
 void main() {
-  // Triangles whose corners took different paths straddle a silhouette: skip them.
-  if (fwidth(vCode) > 0.01 || vEnergy <= 0.0) discard;
-  vec2 ox = dFdx(vOld), oy = dFdy(vOld);
-  vec2 nx = dFdx(vNew), ny = dFdy(vNew);
-  float oldA = abs(ox.x * oy.y - ox.y * oy.x);
-  float newA = abs(nx.x * ny.y - nx.y * ny.x);
-  float I = min(oldA / max(newA, 1e-14), 250.0);
   // light that never touched glass is the same at every wavelength: splat it white
   // (the mean of uColor over the spectrum); only light through glass is dispersed
   vec3 c = vCode < 0.5 ? vec3(1.0) : uColor;
-  oColor = vec4(c * I * vEnergy, 1.0);
+  oColor = vec4(c * vI * vEnergy, 1.0);
+}`;
+
+// Which tiles of the photon grid have a photon that touched glass (one texel per tile).
+export const photonTilesFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+#define T ${PHOTON_TILE}
+uniform highp sampler2D uHits;
+uniform int uGridN;
+out vec4 o;
+${hitsGLSL}
+void main() {
+  ivec2 t0 = ivec2(gl_FragCoord.xy) * T;
+  float any = 0.0;
+  for (int y = 0; y <= T; y++)
+    for (int x = 0; x <= T; x++) {
+      ivec2 ij = min(t0 + ivec2(x, y), ivec2(uGridN - 1));
+      if (texelFetch(uHits, hitTexel(ij), 0).w != 0.0) any = 1.0;
+    }
+  o = vec4(any, 0.0, 0.0, 1.0);
+}`;
+
+// The light of the tiles left out of the mesh: exactly 1 (white) wherever such a tile's
+// cells lie, 0 elsewhere (tiles drawn as a mesh, and outside the grid).
+export const photonBaseFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+#define T ${PHOTON_TILE}
+uniform highp sampler2D uTiles;
+uniform int uGridN;
+uniform vec2 uJitter;
+uniform vec2 uMapSize;
+out vec4 o;
+void main() {
+  vec2 g = gl_FragCoord.xy / uMapSize * float(uGridN - 1) - uJitter;
+  ivec2 cell = ivec2(floor(g));
+  if (g.x < 0.0 || g.y < 0.0 || cell.x > uGridN - 2 || cell.y > uGridN - 2) { o = vec4(0.0); return; }
+  o = texelFetch(uTiles, cell / T, 0).r == 0.0 ? vec4(1.0, 1.0, 1.0, 0.0) : vec4(0.0);
 }`;
 
 export const fullscreenVS = /* glsl */ `#version 300 es
@@ -586,15 +676,49 @@ layout(location = 0) out vec4 o;
 layout(location = 1) out uvec4 oMat;
 void main() {
   vec3 p = uBakeMin + vec3(gl_FragCoord.xy - 0.5, uSlice) * uBakeStep;
-  float best = 1e9;
+  // only the primitives the brick mask allows: the field and the nearest one
+  uint m = maskAt(p);
+  float best = 1e9, d = 1e5;
   uint idx = 0u;
   for (int i = 0; i < MAX_PRIMS; i++) {
     if (i >= uPrimCount) break;
-    float d = primSDF(i, p);
-    if (d < best) { best = d; idx = uint(i); }
+    if ((m & (1u << uint(i))) == 0u) continue;
+    float di = primSDF(i, p);
+    d = smin(d, di, uSmooth);
+    if (di < best) { best = di; idx = uint(i); }
   }
-  o = vec4(sdScene(p), 0.0, 0.0, 1.0);
+  o = vec4(d, 0.0, 0.0, 1.0);
   oMat = uvec4(idx, 0u, 0u, 1u);
+}`;
+
+// Bakes one z-slice of the brick mask: the primitives within uMaskMargin of the
+// nearest one at the brick's centre (the margin covers the brick's half diagonal
+// twice over, plus the blend width, so no other primitive can win inside it).
+export const bakeMaskFS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+${sceneGLSL}
+uniform vec3 uBakeMin;
+uniform vec3 uBrick;
+uniform float uSlice;
+uniform float uMaskMargin;
+out uvec4 o;
+void main() {
+  vec3 p = uBakeMin + (vec3(gl_FragCoord.xy, uSlice + 0.5)) * uBrick;
+  float d[MAX_PRIMS];
+  float best = 1e9;
+  for (int i = 0; i < MAX_PRIMS; i++) {
+    d[i] = 1e9;
+    if (i >= uPrimCount) break;
+    d[i] = primSDF(i, p);
+    best = min(best, d[i]);
+  }
+  uint m = 0u;
+  for (int i = 0; i < MAX_PRIMS; i++) {
+    if (i >= uPrimCount) break;
+    if (d[i] <= best + uMaskMargin) m |= 1u << uint(i);
+  }
+  o = uvec4(m, 0u, 0u, 1u);
 }`;
 
 // Running average of a per-frame texture into an accumulation buffer.
@@ -654,6 +778,9 @@ uniform vec4 uRegion;
 uniform vec2 uRes;           // full render resolution
 uniform int uDiv;            // trace one pixel per uDiv x uDiv block this frame...
 uniform ivec2 uOffset;       // ...namely this one
+uniform bool uTiled;         // ...or, once every pixel has a sample, one 8 x 8 tile per uDiv x uDiv tiles
+uniform ivec2 uGroups;       // tiled: groups of uDiv x uDiv tiles across and down
+uniform ivec2 uPerm;         // tiled: tiles are shuffled, x and y each by a multiplier coprime with uGroups
 uniform float uFrame;
 uniform vec3 uCamPos;
 uniform vec3 uCamRight, uCamUp, uCamFwd;
@@ -817,7 +944,12 @@ vec3 ggxNormal(float alpha, float u1, float u2) {
 }
 
 void main() {
-  ivec2 pix = ivec2(gl_FragCoord.xy) * uDiv + uOffset;     // full-resolution pixel traced by this fragment
+  // Full-resolution pixel traced by this fragment. Tiled, each 8 x 8 block of fragments
+  // traces a block of neighbouring pixels (their paths are alike, so they run well
+  // together), but the blocks are shuffled over the image: the GPU hands out work by
+  // screen area, and glass (slow) next to background (fast) would leave cores idle.
+  ivec2 f = ivec2(gl_FragCoord.xy);
+  ivec2 pix = uTiled ? (((f >> 3) * uPerm) % uGroups * uDiv + uOffset) * 8 + (f & 7) : f * uDiv + uOffset;
   if (pix.x >= int(uRes.x) || pix.y >= int(uRes.y)) { oColor = vec4(0.0); return; }
   rngState = uint(pix.x) * 1973u + uint(pix.y) * 9277u + uint(uFrame) * 26699u + 1u;
   rnd(); rnd();
@@ -1058,6 +1190,9 @@ uniform int uDiv;
 uniform ivec2 uOffset;
 uniform ivec2 uSampleSize;
 uniform bool uReset;
+uniform bool uTiled;         // samples are 8 x 8 tiles, one per uDiv x uDiv tiles, shuffled (see renderFS)
+uniform ivec2 uGroups;
+uniform ivec2 uPermInv;      // inverse of renderFS's uPerm (modulo uGroups)
 uniform float uMinBlend;     // > 0 keeps the image live while the scene animates
 out vec4 o;
 void main() {
@@ -1065,11 +1200,17 @@ void main() {
   vec4 prev = texelFetch(uPrev, p, 0);
   float n = uReset ? 0.0 : prev.a;
   ivec2 cell = p / uDiv;
-  if (p - cell * uDiv == uOffset) {
+  bool traced = p - cell * uDiv == uOffset;
+  if (uTiled) {
+    ivec2 tile = p >> 3, group = tile / uDiv;
+    traced = tile - group * uDiv == uOffset;
+    cell = (group * uPermInv) % uGroups * 8 + (p & 7);
+  }
+  if (traced) {
     vec3 s = texelFetch(uSample, cell, 0).rgb;
     float w = max(1.0 / (n + 1.0), uMinBlend);
     o = vec4(n == 0.0 ? s : mix(prev.rgb, s, w), n + 1.0);
-  } else if (n == 0.0) {
+  } else if (n == 0.0 && !uTiled) {
     vec2 q = vec2(p - uOffset) / float(uDiv);
     ivec2 i = ivec2(floor(q));
     vec2 f = q - vec2(i);

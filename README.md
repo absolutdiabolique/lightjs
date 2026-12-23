@@ -118,14 +118,17 @@ The renderer is built to sustain 100 fps at full HD on an Apple M-series Mac, wi
 - **Baked distance field.** The scene's signed distance field is baked into a 3D texture once per scene change. Rays take large steps through the texture and switch to the exact field only near surfaces.
 - **Tight ray clipping.** Every primitive has its own bounding box. Rays that miss them all skip glass entirely, and far primitives are skipped when evaluating the field.
 - **One field evaluation per loop.** Both tracers are written as a small state machine (march, normal, bounce), so the shader has a single call site for the field. That keeps it compact and coherent on the GPU, about 2× faster than separate loops.
+- **Which primitives matter where.** Next to the distance field, a coarse 3D mask records, for each brick of 4×4×4 voxels, the primitives that could be nearest anywhere in it. The exact field then evaluates only those, usually one of the 16, and its loop visits only the mask's set bits. This made both tracers about 2× faster on the 16-piece scenes, and the bake about 3×.
+- **Load balancing.** The GPU hands out work by screen area. Glass is slow to trace and background is fast, so when one sits next to the other, a few cores do most of the work while the rest wait. Both tracers therefore keep each 8×8 block of neighbouring pixels (or photons) together, so paths that run side by side stay alike, but scatter the blocks over the image with a fixed shuffle. With 1/9 of the pixels traced per frame, a sample now costs about 35 ms instead of 57 ms on the gallery.
+- **Lean caustic mesh.** Each vertex of the photon mesh reads its whole triangle, so a triangle that would add nothing is dropped before it reaches the rasteriser. Dropped triangles: those whose corners took different paths through the glass, and those spread over more than 4096 times their area. Rays leaving glass near grazing had drawn such triangles across the whole map, about 120 layers deep. Tiles of the grid where no photon touched glass aren't drawn at all, since their light lands where it started; one fullscreen pass fills them in. Drawing a pass now takes about 3 ms instead of 21 ms. This also fixed a precision bug: on huge triangles the old per-pixel test for mixed paths failed, and they added stray light. Against a count of the photons' own landing points, the light in the tumbler's shadow was 18% too bright and is now 9%.
 - **Pipelined caustics.** Each frame traces a slice of one photon pass and draws the same share of the previous pass's mesh, so no frame carries a whole pass.
 - **Frame budget.** `targetFps` (default 100) sets a budget, and the measured frame times pick a quality level. The level reacts to the slowest frames, not just the average:
-  - the camera pass traces one pixel per 2×2 up to 5×5 block per frame (interleaved, with an upsampled preview until every pixel has a sample);
-  - the photon pass is spread over up to 8 frames.
+  - the camera pass traces one pixel per 2×2 up to 5×5 block per frame. The first round is interleaved pixels, with an upsampled preview. Once every pixel has a sample, it traces whole 8×8 tiles instead;
+  - the photon pass is spread over up to 8 frames, in steps of 1, 2, 3, 4, 6 and 8 frames, so a level fits the budget closely.
 
   Still images converge to the same full-resolution result.
 
-Measured on a Mac mini (Apple M6) at 1920×1080, uncapped:
+Measured on a Mac mini (Apple M6) at 1920×1080, uncapped, before the mask, load balancing and lean mesh above (frames now do the same work in less time):
 
 | Scene | Still | Orbiting | Slowest 5% of frames |
 | --- | --- | --- | --- |
@@ -153,13 +156,16 @@ These are while the wave map is still refining; once it has converged the light 
 
 ### Detail levels
 
-The fps tables above are at `detail: 'standard'`. The demo now starts at Ultra with a 60 fps budget: it trades frame rate for a sharper caustic map, more photons and deeper paths, so a still image takes longer to converge. Time to a converged image of the coloured glass gallery (headless Chrome on Apple M6, 60 Hz):
+The fps tables above are at `detail: 'standard'`. The demo starts at Ultra with a 60 fps budget: it trades frame rate for a sharper caustic map, more photons and deeper paths, so a still image takes longer to converge. Time to a converged image at 60 fps (headless Chrome on Apple M6, 60 Hz, 756×469), before and after the optimisations above:
 
-| Detail | Caustics converged | 256 samples/px |
-| --- | --- | --- |
-| Standard | 37 s | 45 s |
-| High | 81 s | 77 s |
-| Ultra | about 150 s (800 passes, 512 samples/px) | |
+| Scene and detail | Caustics converged | 256 samples/px | 512 samples/px |
+| --- | --- | --- | --- |
+| Gallery, Standard (360 passes) | 37 → 12 s | 45 → 15 s | 26 s |
+| Gallery, High (600 passes) | 81 → 20 s | 77 → 16 s | 32 s |
+| Gallery, Ultra (800 passes) | 109 → 40 s | 64 → 17 s | 34 s |
+| Jewels, Ultra (800 passes) | 61 → 27 s | 36 → 16 s | 32 s |
+
+Converged images match the earlier renderer to within its own noise. They are 0.3–4% darker, from the stray light removed from the caustic mesh.
 
 The image is readable within a few seconds at every level; the rest is refinement.
 
@@ -203,6 +209,7 @@ A browser draws at most once per display refresh, so on a 60 Hz screen the demo 
 | `renderScale` | `1` | Internal resolution relative to the canvas. |
 | `denoise` | `'color'` | Noise reduction while the image converges: `'color'` smooths rainbow noise and keeps brightness, `'full'` smooths brightness too, `'off'`. |
 | `photonGrid` | `448` | Photon rays per side of the light grid. |
+| `maxSpread` | `4096` | Photon triangles spread over more than this many times their area are dropped (about 0.01% of the light; they cost the most to draw). |
 | `transport` | `'photons'` | How the key light reaches the floor: `'photons'` (ray traced) or `'waves'` (wave optics, no rays). |
 | `waveGrid` | `512` | Waves: field resolution per side (a power of two). `1024` is sharper and about 4× slower. |
 | `waveHalf` | `true` | Waves: keep the field in 16-bit floats with stochastic rounding, about 1.7× faster. Falls back to 32-bit where the GPU's rounding can't be identified. |
